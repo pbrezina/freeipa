@@ -10,36 +10,38 @@ import ctypes
 import pytest
 
 from ipapython import session_storage
+from ipapython.kerberos import KRB5Error
 
 
 def test_session_storage_file_cache(tmp_path, monkeypatch):
     """Exercise the native ABI without a KDC or an existing user's cache."""
     storage = session_storage
+    krb5 = storage.krb5
     monkeypatch.setenv('KRB5CCNAME', 'FILE:{}'.format(tmp_path / 'ccache'))
     principal_name = 'testuser@IPA.TEST'
-    context = storage.krb5_context()
-    principal = storage.krb5_principal()
-    ccache = storage.krb5_ccache()
-    initialize = storage.LIBKRB5.krb5_cc_initialize
+    context = krb5.krb5_context()
+    principal = krb5.krb5_principal()
+    ccache = krb5.krb5_ccache()
+    initialize = krb5.LIBKRB5.krb5_cc_initialize
     initialize.argtypes = (
-        storage.krb5_context, storage.krb5_ccache, storage.krb5_principal,
+        krb5.krb5_context, krb5.krb5_ccache, krb5.krb5_principal,
     )
-    initialize.restype = storage.krb5_error_code
-    initialize.errcheck = storage.krb5_errcheck
+    initialize.restype = krb5.krb5_error_code
+    initialize.errcheck = krb5.krb5_errcheck
     try:
-        storage.krb5_init_context(ctypes.byref(context))
-        storage.krb5_parse_name(
+        krb5.krb5_init_context(ctypes.byref(context))
+        krb5.krb5_parse_name(
             context, principal_name.encode('ascii'), ctypes.byref(principal),
         )
-        storage.krb5_cc_default(context, ctypes.byref(ccache))
+        krb5.krb5_cc_default(context, ctypes.byref(ccache))
         initialize(context, ccache, principal)
     finally:
         if ccache:
-            storage.krb5_cc_close(context, ccache)
+            krb5.krb5_cc_close(context, ccache)
         if principal:
-            storage.krb5_free_principal(context, principal)
+            krb5.krb5_free_principal(context, principal)
         if context:
-            storage.krb5_free_context(context)
+            krb5.krb5_free_context(context)
 
     storage.store_data(principal_name, 'test-key', b'synthetic-value')
     assert storage.get_data(principal_name, 'test-key') == b'synthetic-value'
@@ -74,5 +76,5 @@ class test_session_storage:
         session_storage.remove_data(self.principal, self.key)
         try:
             session_storage.get_data(self.principal, self.key)
-        except session_storage.KRB5Error:
+        except KRB5Error:
             pass
