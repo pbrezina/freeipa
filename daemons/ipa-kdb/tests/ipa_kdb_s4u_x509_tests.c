@@ -752,14 +752,15 @@ static void test_derive_attestation_key_p256(void **state)
     EVP_PKEY_free(pkey_ed);
 }
 
-static int set_cert_cn(X509 *cert, bool issuer, const char *cn)
+static int set_cert_name(X509 *cert, bool issuer, const char *value)
 {
     X509_NAME *name = X509_NAME_new();
+    int nid = issuer ? NID_commonName : NID_name;
     int ok = 0;
 
-    if (name && X509_NAME_add_entry_by_NID(name, NID_commonName, MBSTRING_UTF8,
-                                          (const unsigned char *)cn,
-                                          -1, -1, 0)) {
+    if (name && X509_NAME_add_entry_by_NID(name, nid, MBSTRING_UTF8,
+                                           (const unsigned char *)value,
+                                           -1, -1, 0)) {
         ok = issuer ? X509_set_issuer_name(cert, name)
                     : X509_set_subject_name(cert, name);
     }
@@ -784,8 +785,8 @@ static void test_p256_sign_verify(void **state)
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(cert), 0);
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
-    assert_int_equal(set_cert_cn(cert, false, "test"), 1);
-    assert_int_equal(set_cert_cn(cert, true, "test"), 1);
+    assert_int_equal(set_cert_name(cert, false, "test"), 1);
+    assert_int_equal(set_cert_name(cert, true, "test"), 1);
 
     /* Set an ephemeral P-256 subject public key (distinct from signing key) */
     EVP_PKEY *subject_key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -1150,8 +1151,9 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     X509_gmtime_adj(X509_getm_notBefore(cert), 0);
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
 
-    /* Issuer CN = host principal, Subject CN = user (→ user lookup) */
-    if (!set_cert_cn(cert, true, principal) || !set_cert_cn(cert, false, user))
+    /* Issuer CN = host principal, Subject name = user (no SAN). */
+    if (!set_cert_name(cert, true, principal) ||
+        !set_cert_name(cert, false, user))
         goto done;
 
     /* Subject SPKI: user's registered public key (publickey auth) or ephemeral */
@@ -1326,8 +1328,8 @@ static void test_get_s4u_x509_principal_missing_extension(void **state)
     X509_gmtime_adj(X509_getm_notBefore(cert), 0);
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
 
-    assert_int_equal(set_cert_cn(cert, false, "testhost"), 1);
-    assert_int_equal(set_cert_cn(cert, true, "testhost"), 1);
+    assert_int_equal(set_cert_name(cert, false, "testhost"), 1);
+    assert_int_equal(set_cert_name(cert, true, "testhost"), 1);
     X509_set_pubkey(cert, pkey);
     X509_sign(cert, pkey, NULL);  /* Ed25519 ignores the md arg */
 
@@ -1376,7 +1378,7 @@ static void run_full_pipeline_test(int fips_mode)
 
     const char *hostname  = "testhost.example.com";
     const char *realm     = "EXAMPLE.COM";
-    const char *user      = "testuser";
+    char user[301];
     const krb5_enctype enctype = 18;  /* AES256-CTS-HMAC-SHA1-96 */
     const uint32_t kvno = 1;
 
@@ -1397,6 +1399,10 @@ static void run_full_pipeline_test(int fips_mode)
     char *user_pubkey_line = NULL;
     krb5_data user_ssh_key_data = { 0 };
     krb5_db_entry *entry_out = NULL;
+
+    /* Long enough to detect any truncation in the no-SAN fallback. */
+    memset(user, 'u', sizeof(user) - 1);
+    user[sizeof(user) - 1] = '\0';
 
     /*
      * Generate the user's Ed25519 SSH key (deterministic seed) so the cert's
@@ -1517,7 +1523,7 @@ static void run_full_pipeline_test(int fips_mode)
 
     assert_int_equal(krb5_init_context(&kctx), 0);
 
-    /* hint_princ = "testuser@EXAMPLE.COM" */
+    /* The TGS request hint must match the whole Subject name. */
     assert_int_equal(
         krb5_build_principal(kctx, &hint_princ,
                              (unsigned int)strlen(realm), realm,
@@ -1529,7 +1535,8 @@ static void run_full_pipeline_test(int fips_mode)
     krb5_data cert_data = { 0, (unsigned int)cert_der_len, (char *)cert_der };
 
     krb5_error_code ret =
-        ipadb_get_s4u_x509_principal_impl(kctx, &cert_data, hint_princ, 0,
+        ipadb_get_s4u_x509_principal_impl(kctx, &cert_data, hint_princ,
+                                          KRB5_KDB_FLAG_CLIENT,
                                           &entry_out, fips_mode);
 
     /* ---- Verify results ---- */
@@ -1586,7 +1593,7 @@ static void test_get_s4u_x509_principal_full_pipeline_fips(void **state)
 /* ------------------------------------------------------------------ *
  * Test: ssh_s4u_verify_context() mismatch path                        *
  *                                                                     *
- * Verifies that supplying a cert whose Subject CN differs from the    *
+ * Verifies that supplying a cert whose Subject name differs from the  *
  * S4U2Self hint principal is rejected with                            *
  * KRB5KDC_ERR_CLIENT_NAME_MISMATCH — the core anti-substitution gate. *
  * ------------------------------------------------------------------ */
@@ -1597,12 +1604,12 @@ static void test_ssh_s4u_verify_context_mismatch(void **state)
     krb5_context kctx = NULL;
     assert_int_equal(krb5_init_context(&kctx), 0);
 
-    /* Build a minimal cert whose Subject CN is "alice" */
+    /* Build a minimal cert whose Subject name is "alice". */
     X509 *cert = X509_new();
     assert_non_null(cert);
-    assert_int_equal(set_cert_cn(cert, false, "alice"), 1);
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
 
-    /* Hint principal is "bob@EXAMPLE.COM" — different from cert CN */
+    /* Hint principal is "bob@EXAMPLE.COM" — different from the Subject. */
     krb5_principal hint = NULL;
     assert_int_equal(krb5_parse_name(kctx, "bob@EXAMPLE.COM", &hint), 0);
 

@@ -112,7 +112,7 @@ openssl x509 -in cert.der -inform DER -text -noout
 
 4. **Certificate** (`ipalib.x509_attestation.cert`) — Build a short-lived (≤ 300 s) X.509 v3
    certificate signed by the derived attestation key:
-   - Subject CN: SSH username
+   - Subject X.520 `name` (`2.5.4.41`): SSH username
    - Issuer CN: `host/<hostname>@<REALM>`
    - SubjectPublicKeyInfo: user's SSH public key (publickey auth) or an
      ephemeral key for other authentication methods
@@ -160,7 +160,7 @@ checksum over the PA-S4U-X509-USER payload using the TGS session key.
      from the host LDAP entry — no second LDAP round-trip).
 6. Verify the binding signature.
 7. Parse `id-ce-sshAuthnContext`; resolve the user principal from the PKINIT SAN
-   (preferred) or Subject CN (fallback).
+   (preferred) or Subject `name` (fallback).
 8. For `authMethod == "publickey"`: compare cert SPKI against the user's
    registered `ipasshpubkey` values; set `attested = true` only on match.
    For all other methods: set `attested = true` unconditionally.
