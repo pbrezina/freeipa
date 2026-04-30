@@ -34,6 +34,7 @@ from .keytab import KeytabEntry
 
 # Mirrors SSH_S4U_CERT_LIFETIME_MAX in gss-s4u-x509-internal.h
 CERT_LIFETIME_MAX = 300  # seconds
+OID_X520_NAME = x509.ObjectIdentifier("2.5.4.41")
 
 
 def _build_cert_core(
@@ -52,7 +53,7 @@ def _build_cert_core(
 
     Parameters
     ----------
-    user:              Kerberos principal name (cert Subject CN, PKINIT SAN).
+    user:              Username (cert Subject name and PKINIT SAN).
     realm:             Kerberos realm.
     service_type:      Service identifier: "ssh", "oidc", "pam", etc.
                        Used as HKDF salt prefix and stored in the
@@ -132,7 +133,7 @@ def _build_cert_core(
             x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, principal),
         ]))
         .subject_name(x509.Name([
-            x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, user),
+            x509.NameAttribute(OID_X520_NAME, user),
         ]))
         .public_key(actual_subject_key)
         .add_extension(
@@ -222,7 +223,7 @@ def build_attestation_cert(
 
     Parameters
     ----------
-    user:            SSH username (cert Subject CN, PKINIT SAN principal).
+    user:            SSH username (cert Subject name and PKINIT SAN).
     realm:           Kerberos realm.
     auth_method:     "publickey", "password", or "keyboard-interactive".
     session_id:      SSH session ID bytes (random 32 bytes for non-SSH use).
@@ -273,7 +274,7 @@ def build_oidc_attestation_cert(
 
     Parameters
     ----------
-    user:               Kerberos principal name (Subject CN, PKINIT SAN).
+    user:               Username (cert Subject name and PKINIT SAN).
     realm:              Kerberos realm.
     issuer:             OIDC issuer URL (e.g. "https://idp.example.com").
     access_token_hash:  SHA-256 digest of the OIDC access token (32 bytes).
@@ -328,7 +329,7 @@ def build_service_attestation_cert(
 
     Parameters
     ----------
-    user:              Kerberos principal name (Subject CN, PKINIT SAN).
+    user:              Username (cert Subject name and PKINIT SAN).
     realm:             Kerberos realm.
     service_type:      Service identifier, e.g. "pam".
                        Determines the HKDF salt, binding label, and the

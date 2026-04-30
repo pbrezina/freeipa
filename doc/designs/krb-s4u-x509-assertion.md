@@ -439,7 +439,7 @@ derived key.  The KDC establishes trust by re-deriving the public key from the
 keytab — no CA hierarchy is involved.
 
 - Issuer: `CN = <service Kerberos principal>` (e.g. `host/hostname@REALM`)
-- Subject: `CN = <username>`
+- Subject: X.520 `name` (`2.5.4.41`) = `<username>`
 - SubjectPublicKeyInfo: user's public key (publickey auth) or ephemeral key
 
 #### Standard extensions
@@ -541,7 +541,7 @@ extract the PKINIT SAN, or perform any X.509 processing.
 `subject_cert` in PA-S4U-X509-USER.
 
 The `id-pkinit-san` OtherName in the certificate is placed there for the KDB
-plugin to read (`s4u_lookup_user_by_cn()` in `ipa_kdb_s4u_x509.c`).  PKINIT
+plugin to read (`s4u_lookup_cert_user()` in `ipa_kdb_s4u_x509.c`).  PKINIT
 SAN processing in the MIT Kerberos source tree occurs only in
 `src/plugins/preauth/pkinit/` (`pkinit_crypto_openssl.c`, `pkinit_srv.c`) —
 exclusively on the KDC side during a PKINIT AS-REQ, which is an entirely
@@ -632,9 +632,9 @@ Both paths perform the same certificate verification sequence inside the plugin:
     call `h->verify_context(kctx, h, cert, hint_princ, flags, svc_context, entry_out)`.
     The handler resolves the user principal (see step 11) and stores attestation
     result in `user_entry->e_data->s4u` for later use in `issue_pac`.
-11. User principal resolution (inside `verify_context` via `s4u_lookup_user_by_cn()`):
+11. User principal resolution (inside `verify_context` via `s4u_lookup_cert_user()`):
     prefer the `id-pkinit-san` OtherName (RFC 4556 §3.1) in the cert's SAN;
-    fall back to the Subject CN when the PKINIT SAN is absent.  The resolved
+    fall back to the Subject `name` when no PKINIT SAN can be read.  The resolved
     username is looked up in two passes:
 
     - **Pass 1 — IPA principal lookup:** look up `username@REALM` as a local IPA
@@ -682,7 +682,7 @@ per-service handler.
 | Cert signature invalid | `KRB5KDC_ERR_CERTIFICATE_MISMATCH` |
 | Service key not in LDAP | `KRB5KDC_ERR_CERTIFICATE_MISMATCH` |
 | Binding signature invalid | `KRB5KDC_ERR_CERTIFICATE_MISMATCH` |
-| Subject CN / principal mismatch | `KRB5KDC_ERR_CLIENT_NAME_MISMATCH` |
+| Certificate / principal mismatch | `KRB5KDC_ERR_CLIENT_NAME_MISMATCH` |
 | User principal not found | `KRB5_KDB_NOENTRY` |
 
 ### Auth Indicator Injection
@@ -984,7 +984,7 @@ user-registered) so no LDAP key comparison is needed or useful.
 
 ### Default Trust View ID Override Fallback
 
-When `s4u_lookup_user_by_cn()` cannot resolve the username as a local IPA
+When `s4u_lookup_cert_user()` cannot resolve the username as a local IPA
 Kerberos principal (`KRB5_KDB_NOENTRY`) and the call is in TGS/S4U2Self context
 (`KRB5_KDB_FLAG_REFERRAL_OK` clear), it performs a second LDAP search against
 the Default Trust View:

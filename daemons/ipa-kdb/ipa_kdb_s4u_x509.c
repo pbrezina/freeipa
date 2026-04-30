@@ -1119,7 +1119,7 @@ find_handler(const char *service_type)
 }
 
 /*
- * s4u_lookup_user_by_cn — resolve the client principal from the cert and
+ * s4u_lookup_cert_user — resolve the client principal from the cert and
  * look it up in the KDB.  Returns the user entry and its ipadb_e_data;
  * caller owns the entry.
  *
@@ -1141,12 +1141,12 @@ find_handler(const char *service_type)
  *               (see doc/designs/krb-s4u-x509-assertion.md Open Questions).
  */
 static krb5_error_code
-s4u_lookup_user_by_cn(krb5_context kcontext,
-                       X509 *cert,
-                       krb5_const_principal hint_princ,
-                       unsigned int flags,
-                       krb5_db_entry **entry_out,
-                       struct ipadb_e_data **ied_out)
+s4u_lookup_cert_user(krb5_context kcontext,
+                     X509 *cert,
+                     krb5_const_principal hint_princ,
+                     unsigned int flags,
+                     krb5_db_entry **entry_out,
+                     struct ipadb_e_data **ied_out)
 {
     krb5_principal user_princ = NULL;
     krb5_db_entry *user_entry = NULL;
@@ -1155,40 +1155,38 @@ s4u_lookup_user_by_cn(krb5_context kcontext,
     /* Prefer id-pkinit-san OtherName (RFC 4556 §3.1) */
     ret = cert_get_pkinit_san_principal(kcontext, cert, &user_princ);
     if (ret != 0) {
-        /* Fall back to Subject CN */
+        /* Fall back to the X.520 name attribute in the Subject. */
         const X509_NAME *subj = X509_get_subject_name(cert);
-        char cn_buf[256];
+        unsigned char *name = NULL;
 
         if (!subj) {
             krb5_klog_syslog(LOG_ERR, "S4U X.509: cert has no Subject");
             return KRB5KDC_ERR_PREAUTH_FAILED;
         }
-        int idx = X509_NAME_get_index_by_NID(subj, NID_commonName, -1);
+        int idx = X509_NAME_get_index_by_NID(subj, NID_name, -1);
         const X509_NAME_ENTRY *entry = X509_NAME_get_entry(subj, idx);
-        const ASN1_STRING *cn = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
-        int cn_len = cn ? ASN1_STRING_length(cn) : 0;
+        const ASN1_STRING *value = entry ? X509_NAME_ENTRY_get_data(entry)
+                                         : NULL;
+        int name_len = value ? ASN1_STRING_to_UTF8(&name, value) : 0;
 
-        if (cn_len <= 0) {
+        if (name_len <= 0 || memchr(name, '\0', (size_t)name_len)) {
+            OPENSSL_free(name);
             krb5_klog_syslog(LOG_ERR,
-                             "S4U X.509: no PKINIT SAN and no Subject CN");
+                             "S4U X.509: no PKINIT SAN and no valid "
+                             "Subject name");
             return KRB5KDC_ERR_PREAUTH_FAILED;
         }
 
-        /* Preserve the raw bytes and truncation of the old text accessor. */
-        size_t len = (size_t)cn_len;
-        if (len >= sizeof(cn_buf))
-            len = sizeof(cn_buf) - 1;
-        memcpy(cn_buf, ASN1_STRING_get0_data(cn), len);
-        cn_buf[len] = '\0';
-
         const krb5_data *realm = krb5_princ_realm(kcontext, hint_princ);
-        ret = krb5_build_principal(kcontext, &user_princ,
-                                    (unsigned int)realm->length, realm->data,
-                                    cn_buf, (char *)NULL);
+        ret = krb5_build_principal_ext(kcontext, &user_princ,
+                                       realm->length, realm->data,
+                                       (unsigned int)name_len,
+                                       (const char *)name, 0U);
+        OPENSSL_free(name);
         if (ret) {
             krb5_klog_syslog(LOG_ERR,
-                             "S4U X.509: cannot build principal from CN '%s'",
-                             cn_buf);
+                             "S4U X.509: cannot build principal from "
+                             "Subject name");
             return ret;
         }
     }
@@ -1498,10 +1496,9 @@ s4u_lookup_user_by_cn(krb5_context kcontext,
 /* ------------------------------------------------------------------ *
  * SSH service context verification callback.                          *
  *                                                                     *
- * Resolves the client principal via s4u_lookup_user_by_cn() (PKINIT  *
- * SAN preferred, Subject CN fallback) and populates the user entry's  *
- * e_data with SSH attestation fields.  flags are forwarded verbatim   *
- * to s4u_lookup_user_by_cn(); see that function for flag semantics.  *
+ * Resolves the client principal using s4u_lookup_cert_user() and
+ * populates the user entry's e_data with SSH attestation fields.
+ * See s4u_lookup_cert_user() for the forwarded flag semantics.
  * ------------------------------------------------------------------ */
 static krb5_error_code
 ssh_s4u_verify_context(krb5_context kcontext,
@@ -1517,8 +1514,8 @@ ssh_s4u_verify_context(krb5_context kcontext,
     struct ipadb_e_data *ied = NULL;
     krb5_error_code ret;
 
-    ret = s4u_lookup_user_by_cn(kcontext, cert, hint_princ, flags,
-                                 &user_entry, &ied);
+    ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
+                               &user_entry, &ied);
     if (ret)
         return ret;
 
@@ -1644,8 +1641,8 @@ oidc_s4u_verify_context(krb5_context kcontext,
     struct ipadb_e_data *ied = NULL;
     krb5_error_code ret;
 
-    ret = s4u_lookup_user_by_cn(kcontext, cert, hint_princ, flags,
-                                 &user_entry, &ied);
+    ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
+                               &user_entry, &ied);
     if (ret)
         return ret;
 
@@ -1740,8 +1737,8 @@ svc_s4u_verify_context(krb5_context kcontext,
     struct ipadb_e_data *ied = NULL;
     krb5_error_code ret;
 
-    ret = s4u_lookup_user_by_cn(kcontext, cert, hint_princ, flags,
-                                 &user_entry, &ied);
+    ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
+                               &user_entry, &ied);
     if (ret)
         return ret;
 
@@ -1836,10 +1833,10 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
         if (!as_cert)
             return KRB5KDC_ERR_PREAUTH_FAILED;
         struct ipadb_e_data *ied_unused = NULL;
-        krb5_error_code as_ret = s4u_lookup_user_by_cn(kcontext, as_cert,
-                                                        princ, flags,
-                                                        entry_out,
-                                                        &ied_unused);
+        krb5_error_code as_ret = s4u_lookup_cert_user(kcontext, as_cert,
+                                                      princ, flags,
+                                                      entry_out,
+                                                      &ied_unused);
         X509_free(as_cert);
         return as_ret;
     }
