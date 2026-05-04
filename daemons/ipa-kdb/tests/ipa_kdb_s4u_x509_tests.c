@@ -768,6 +768,108 @@ static int set_cert_name(X509 *cert, bool issuer, const char *value)
     return ok;
 }
 
+static void add_pkinit_san(X509 *cert, const char *realm,
+                           const krb5_data *components, size_t count)
+{
+    unsigned char fields[256], principal[128], names[96], seq[256];
+    size_t len, plen, nlen = 0;
+    size_t realm_len = strlen(realm);
+
+    if (realm_len > 64) {
+        fail_msg("Test realm is too long");
+        return;
+    }
+    len = tder_wrap(seq, V_ASN1_GENERALSTRING, (const unsigned char *)realm,
+                    realm_len);
+    len = tder_explicit(fields, 0, seq, len);
+    plen = tder_integer(seq, KRB5_NT_PRINCIPAL);
+    plen = tder_explicit(principal, 0, seq, plen);
+    for (size_t i = 0; i < count; i++) {
+        assert_true(components[i].length + 4 <= sizeof(names) - nlen);
+        nlen += tder_wrap(names + nlen, V_ASN1_GENERALSTRING,
+                          (const unsigned char *)components[i].data,
+                          components[i].length);
+    }
+    nlen = tder_sequence(seq, names, nlen);
+    plen += tder_explicit(principal + plen, 1, seq, nlen);
+    plen = tder_sequence(seq, principal, plen);
+    len += tder_explicit(fields + len, 1, seq, plen);
+    len = tder_sequence(seq, fields, len);
+
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_PKINIT_SAN, 1);
+    ASN1_TYPE *value = ASN1_TYPE_new();
+    ASN1_STRING *der = ASN1_STRING_type_new(V_ASN1_SEQUENCE);
+    GENERAL_NAME *name = GENERAL_NAME_new();
+    GENERAL_NAMES *sans = sk_GENERAL_NAME_new_null();
+
+    assert_non_null(oid);
+    assert_non_null(value);
+    assert_non_null(der);
+    assert_non_null(name);
+    assert_non_null(sans);
+    assert_int_equal(ASN1_STRING_set(der, seq, (int)len), 1);
+    ASN1_TYPE_set(value, V_ASN1_SEQUENCE, der);
+    assert_int_equal(GENERAL_NAME_set0_othername(name, oid, value), 1);
+    assert_int_equal(sk_GENERAL_NAME_push(sans, name), 1);
+    assert_int_equal(X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 1,
+                                       X509V3_ADD_DEFAULT), 1);
+    GENERAL_NAMES_free(sans);
+}
+
+static void test_pkinit_san_principal(void **state)
+{
+    const char *realm = "TRUSTED.TEST";
+    krb5_data components[] = {
+        { .data = "alice/ops@TRUSTED.TEST",
+          .length = sizeof("alice/ops@TRUSTED.TEST") - 1 },
+        { .data = "with\\slash", .length = sizeof("with\\slash") - 1 },
+    };
+    krb5_context kctx = NULL;
+    krb5_principal actual = NULL, expected = NULL;
+    X509 *cert = X509_new();
+
+    assert_non_null(cert);
+    assert_int_equal(krb5_init_context(&kctx), 0);
+    add_pkinit_san(cert, realm, components, 2);
+    assert_int_equal(krb5_build_principal(kctx, &expected, strlen(realm), realm,
+                                          components[0].data, components[1].data,
+                                          (char *)NULL), 0);
+    assert_int_equal(cert_get_pkinit_san_principal(kctx, cert, &actual), 0);
+    assert_true(krb5_principal_compare(kctx, actual, expected));
+
+    krb5_free_principal(kctx, expected);
+    krb5_free_principal(kctx, actual);
+    krb5_free_context(kctx);
+    X509_free(cert);
+}
+
+static void test_invalid_pkinit_san_no_subject_fallback(void **state)
+{
+    const char *realm = "EXAMPLE.TEST";
+    krb5_data component = {
+        .data = "alice\0suffix", .length = sizeof("alice\0suffix") - 1,
+    };
+    krb5_context kctx = NULL;
+    krb5_principal hint = NULL;
+    krb5_db_entry *entry = NULL;
+    struct ipadb_e_data *ied = NULL;
+    X509 *cert = X509_new();
+
+    assert_non_null(cert);
+    assert_int_equal(krb5_init_context(&kctx), 0);
+    assert_int_equal(krb5_parse_name(kctx, "alice@EXAMPLE.TEST", &hint), 0);
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
+    add_pkinit_san(cert, realm, &component, 1);
+    assert_int_equal(s4u_lookup_cert_user(kctx, cert, hint, KRB5_KDB_FLAG_CLIENT,
+                                          &entry, &ied),
+                     KRB5KDC_ERR_PREAUTH_FAILED);
+    assert_null(entry);
+
+    krb5_free_principal(kctx, hint);
+    krb5_free_context(kctx);
+    X509_free(cert);
+}
+
 /* Smoke-test: create a fresh P-256 key (as the SSH server would), sign a
  * minimal X.509 certificate with it, then verify the signature. */
 static void test_p256_sign_verify(void **state)
@@ -1653,6 +1755,8 @@ int main(void)
         cmocka_unit_test(test_derive_attestation_key_ed25519),
         cmocka_unit_test(test_derive_attestation_key_p256),
         cmocka_unit_test(test_p256_sign_verify),
+        cmocka_unit_test(test_pkinit_san_principal),
+        cmocka_unit_test(test_invalid_pkinit_san_no_subject_fallback),
         /* verify_binding_signature */
         cmocka_unit_test(test_verify_binding_signature_valid),
         cmocka_unit_test(test_verify_binding_signature_bad_sig),
