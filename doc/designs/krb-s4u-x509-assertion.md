@@ -634,7 +634,7 @@ Both paths perform the same certificate verification sequence inside the plugin:
     result in `user_entry->e_data->s4u` for later use in `issue_pac`.
 11. User principal resolution (inside `verify_context` via `s4u_lookup_cert_user()`):
     prefer the `id-pkinit-san` OtherName (RFC 4556 §3.1) in the cert's SAN;
-    fall back to the Subject `name` when no PKINIT SAN can be read.  The resolved
+    fall back to the Subject `name` when the PKINIT SAN is absent.  The resolved
     username is looked up in two passes:
 
     - **Pass 1 — IPA principal lookup:** look up `username@REALM` as a local IPA

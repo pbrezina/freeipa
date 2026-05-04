@@ -183,155 +183,119 @@ IMPLEMENT_ASN1_FUNCTIONS(OIDC_AUTHN_CONTEXT)
  * ------------------------------------------------------------------ */
 #define OID_PKINIT_SAN "1.3.6.1.5.2.2"
 
-/* Minimal DER TLV reader: reads tag+length, returns pointer to content. */
-static int
-der_tlv_read(const unsigned char **p, const unsigned char *end,
-             int expected_tag,
-             const unsigned char **content, size_t *content_len)
+typedef struct {
+    ASN1_INTEGER *type;
+    STACK_OF(ASN1_GENERALSTRING) *components;
+} S4U_PRINCIPAL_NAME;
+
+ASN1_SEQUENCE(S4U_PRINCIPAL_NAME) = {
+    ASN1_EXP(S4U_PRINCIPAL_NAME, type, ASN1_INTEGER, 0),
+    ASN1_EXP_SEQUENCE_OF(S4U_PRINCIPAL_NAME, components, ASN1_GENERALSTRING, 1),
+} static_ASN1_SEQUENCE_END(S4U_PRINCIPAL_NAME)
+
+typedef struct {
+    ASN1_GENERALSTRING *realm;
+    S4U_PRINCIPAL_NAME *name;
+} S4U_KRB5_PRINCIPAL_NAME;
+
+ASN1_SEQUENCE(S4U_KRB5_PRINCIPAL_NAME) = {
+    ASN1_EXP(S4U_KRB5_PRINCIPAL_NAME, realm, ASN1_GENERALSTRING, 0),
+    ASN1_EXP(S4U_KRB5_PRINCIPAL_NAME, name, S4U_PRINCIPAL_NAME, 1),
+} static_ASN1_SEQUENCE_END(S4U_KRB5_PRINCIPAL_NAME)
+
+/* Set a length-counted view borrowed from the decoded SAN. */
+static bool
+san_string_to_krb5_data(const ASN1_GENERALSTRING *str, krb5_data *data)
 {
-    if (*p >= end || (int)**p != expected_tag)
-        return -1;
-    (*p)++;
-    if (*p >= end)
-        return -1;
-    size_t len;
-    if (**p & 0x80) {
-        int nb = **p & 0x7f;
-        (*p)++;
-        if (nb < 1 || nb > 3 || *p + nb > end)
-            return -1;
-        len = 0;
-        while (nb--)
-            len = (len << 8) | *(*p)++;
-    } else {
-        len = *(*p)++;
-    }
-    if (*p + len > end)
-        return -1;
-    *content = *p;
-    *content_len = len;
-    *p += len;
-    return 0;
+    const unsigned char *bytes = ASN1_STRING_get0_data(str);
+    int len = ASN1_STRING_length(str);
+
+    if (!bytes || len <= 0 || memchr(bytes, '\0', (size_t)len))
+        return false;
+
+    data->magic = KV5M_DATA;
+    data->length = (unsigned int)len;
+    data->data = (char *)bytes;
+    return true;
 }
 
-/*
- * Parse a KRB5PrincipalName DER blob (the SEQUENCE content inside the
- * id-pkinit-san OtherName value) and reconstruct the principal string.
- *
- * For a single-component name "alice@REALM" the result is "alice@REALM".
- * For a two-component name the result is "comp0/comp1@REALM" (service form).
- *
- * The caller must free *princ_str_out.
- */
-static int
-parse_krb5_principal_name(const unsigned char *der, size_t derlen,
-                           char **princ_str_out)
+static krb5_error_code
+parse_krb5_principal_name(krb5_context kcontext, const ASN1_STRING *seq,
+                          krb5_principal *princ_out)
 {
-    const unsigned char *p = der, *end = der + derlen;
-    const unsigned char *seq, *c0, *c1, *gs, *inner, *c1a, *c1b, *ns;
-    size_t seq_len, c0_len, c1_len, gs_len, inner_len, c1a_len, c1b_len;
-    size_t ns_len;
-    char *realm = NULL;
-    int ret = -1;
+    const unsigned char *der = ASN1_STRING_get0_data(seq);
+    const unsigned char *p = der;
+    const ASN1_ITEM *item = ASN1_ITEM_rptr(S4U_KRB5_PRINCIPAL_NAME);
+    int len = ASN1_STRING_length(seq);
+    S4U_KRB5_PRINCIPAL_NAME *san = NULL;
+    /* As before, look up the name as an ordinary Kerberos principal. */
+    krb5_principal_data principal = {
+        .magic = KV5M_PRINCIPAL,
+        .type = KRB5_NT_PRINCIPAL,
+    };
+    krb5_error_code ret = KRB5KDC_ERR_PREAUTH_FAILED;
 
-    /* Outer SEQUENCE */
-    if (der_tlv_read(&p, end, 0x30, &seq, &seq_len) < 0)
+    if (!der || len <= 0)
         goto out;
 
-    {
-        const unsigned char *sp = seq, *se = seq + seq_len;
+    san = (S4U_KRB5_PRINCIPAL_NAME *)ASN1_item_d2i(NULL, &p, len, item);
+    if (!san || p != der + len ||
+        !san_string_to_krb5_data(san->realm, &principal.realm))
+        goto out;
 
-        /* [0] EXPLICIT GeneralString (realm) */
-        if (der_tlv_read(&sp, se, 0xa0, &c0, &c0_len) < 0)
-            goto out;
-        {
-            const unsigned char *cp = c0, *ce = c0 + c0_len;
-            if (der_tlv_read(&cp, ce, 0x1b, &gs, &gs_len) < 0)
-                goto out;
-            realm = strndup((const char *)gs, gs_len);
-            if (!realm)
-                goto out;
-        }
+    principal.length = sk_ASN1_GENERALSTRING_num(san->name->components);
+    if (principal.length <= 0)
+        goto out;
 
-        /* [1] EXPLICIT SEQUENCE (PrincipalName) */
-        if (der_tlv_read(&sp, se, 0xa1, &c1, &c1_len) < 0)
-            goto out;
-        {
-            const unsigned char *cp = c1, *ce = c1 + c1_len;
-            if (der_tlv_read(&cp, ce, 0x30, &inner, &inner_len) < 0)
-                goto out;
-            {
-                const unsigned char *ip = inner, *ie = inner + inner_len;
-                /* [0] EXPLICIT INTEGER (name-type) — skip */
-                if (der_tlv_read(&ip, ie, 0xa0, &c1a, &c1a_len) < 0)
-                    goto out;
-                /* [1] EXPLICIT SEQUENCE OF GeneralString (name-string) */
-                if (der_tlv_read(&ip, ie, 0xa1, &c1b, &c1b_len) < 0)
-                    goto out;
-                {
-                    const unsigned char *np = c1b, *ne = c1b + c1b_len;
-                    if (der_tlv_read(&np, ne, 0x30, &ns, &ns_len) < 0)
-                        goto out;
-                    {
-                        const unsigned char *gp = ns, *ge = ns + ns_len;
-                        /* Collect name-string components */
-                        char *buf = NULL;
-                        size_t buflen = 0;
-                        FILE *ms = open_memstream(&buf, &buflen);
-                        if (!ms) goto out;
-                        bool first = true;
-                        while (gp < ge) {
-                            const unsigned char *comp;
-                            size_t comp_len;
-                            if (der_tlv_read(&gp, ge, 0x1b,
-                                             &comp, &comp_len) < 0) {
-                                fclose(ms);
-                                free(buf);
-                                goto out;
-                            }
-                            if (!first) fputc('/', ms);
-                            fwrite(comp, 1, comp_len, ms);
-                            first = false;
-                        }
-                        fprintf(ms, "@%s", realm);
-                        fclose(ms);
-                        *princ_str_out = buf;
-                        ret = 0;
-                    }
-                }
-            }
-        }
+    principal.data = calloc(principal.length, sizeof(*principal.data));
+    if (!principal.data) {
+        ret = ENOMEM;
+        goto out;
     }
+
+    for (int i = 0; i < principal.length; i++) {
+        const ASN1_GENERALSTRING *comp =
+            sk_ASN1_GENERALSTRING_value(san->name->components, i);
+        if (!san_string_to_krb5_data(comp, &principal.data[i]))
+            goto out;
+    }
+
+    /* Copy the fields directly: '@', '/' and '\\' are not syntax here. */
+    ret = krb5_copy_principal(kcontext, &principal, princ_out);
+
 out:
-    free(realm);
+    free(principal.data);
+    ASN1_item_free((ASN1_VALUE *)san, item);
     return ret;
 }
 
 /*
  * Extract the Kerberos principal from the id-pkinit-san OtherName in the
- * cert's SubjectAltName extension.  Parses the KRB5PrincipalName DER and
- * calls krb5_parse_name() to produce a krb5_principal.
+ * cert's SubjectAltName extension.
  *
  * Returns 0 and sets *princ_out on success; caller must free with
- * krb5_free_principal().  Returns KRB5KDC_ERR_PREAUTH_FAILED if no
- * valid id-pkinit-san is found.
+ * krb5_free_principal().  Returns KRB5_KDB_NOENTRY if absent, or an error
+ * if the SAN cannot be read.
  */
 static krb5_error_code
 cert_get_pkinit_san_principal(krb5_context kcontext, X509 *cert,
-                               krb5_principal *princ_out)
+                              krb5_principal *princ_out)
 {
     STACK_OF(GENERAL_NAME) *sans = NULL;
-    ASN1_OBJECT             *oid  = NULL;
-    krb5_error_code          ret  = KRB5KDC_ERR_PREAUTH_FAILED;
-    char                    *pstr = NULL;
+    ASN1_OBJECT *oid = NULL;
+    const ASN1_STRING *seq = NULL;
+    krb5_error_code ret = KRB5_KDB_NOENTRY;
+    int status;
 
-    sans = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    sans = X509_get_ext_d2i(cert, NID_subject_alt_name, &status, NULL);
     if (!sans)
-        return KRB5KDC_ERR_PREAUTH_FAILED;
+        return status == -1 ? KRB5_KDB_NOENTRY : KRB5KDC_ERR_PREAUTH_FAILED;
 
     oid = OBJ_txt2obj(OID_PKINIT_SAN, 1);
-    if (!oid)
+    if (!oid) {
+        ret = KRB5KDC_ERR_PREAUTH_FAILED;
         goto out;
+    }
 
     for (int i = 0; i < sk_GENERAL_NAME_num(sans); i++) {
         GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
@@ -343,27 +307,16 @@ cert_get_pkinit_san_principal(krb5_context kcontext, X509 *cert,
             continue;
 
         /* oname->value->value.sequence contains KRB5PrincipalName DER */
-        if (oname->value->type != V_ASN1_SEQUENCE)
-            continue;
-
-        const ASN1_STRING *seq = oname->value->value.sequence;
-        if (!seq || !ASN1_STRING_get0_data(seq) || ASN1_STRING_length(seq) <= 0)
-            continue;
-
-        if (parse_krb5_principal_name(ASN1_STRING_get0_data(seq),
-                                       (size_t)ASN1_STRING_length(seq),
-                                       &pstr) < 0) {
-            krb5_klog_syslog(LOG_WARNING,
-                             "S4U X.509: failed to parse PKINIT SAN DER");
-            continue;
+        if (seq || oname->value->type != V_ASN1_SEQUENCE ||
+            !oname->value->value.sequence) {
+            ret = KRB5KDC_ERR_PREAUTH_FAILED;
+            goto out;
         }
-
-        ret = krb5_parse_name(kcontext, pstr, princ_out);
-        free(pstr);
-        pstr = NULL;
-        if (ret == 0)
-            break;
+        seq = oname->value->value.sequence;
     }
+
+    if (seq)
+        ret = parse_krb5_principal_name(kcontext, seq, princ_out);
 
 out:
     ASN1_OBJECT_free(oid);
@@ -1154,7 +1107,11 @@ s4u_lookup_cert_user(krb5_context kcontext,
 
     /* Prefer id-pkinit-san OtherName (RFC 4556 §3.1) */
     ret = cert_get_pkinit_san_principal(kcontext, cert, &user_princ);
-    if (ret != 0) {
+    if (ret != 0 && ret != KRB5_KDB_NOENTRY) {
+        krb5_klog_syslog(LOG_ERR, "S4U X.509: cannot read PKINIT SAN");
+        return ret;
+    }
+    if (ret == KRB5_KDB_NOENTRY) {
         /* Fall back to the X.520 name attribute in the Subject. */
         const X509_NAME *subj = X509_get_subject_name(cert);
         unsigned char *name = NULL;
