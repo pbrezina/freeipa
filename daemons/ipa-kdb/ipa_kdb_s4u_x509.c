@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 #include <arpa/inet.h>
 
 #include <openssl/x509.h>
@@ -394,7 +395,7 @@ typedef void  (*s4u_free_context_fn)(void *ctx);
  * Locate a named extension in an X.509 cert and return its value bytes.
  * The returned pointer is into the cert's internal storage (not allocated).
  * ------------------------------------------------------------------ */
-static int cert_get_extension(X509 *cert, const char *oid_str,
+static int cert_get_extension(const X509 *cert, const char *oid_str,
                               const unsigned char **data_out, size_t *len_out)
 {
     ASN1_OBJECT *obj = OBJ_txt2obj(oid_str, 1 /* require dotted form */);
@@ -406,17 +407,54 @@ static int cert_get_extension(X509 *cert, const char *oid_str,
     if (idx < 0)
         return -1;
 
-    X509_EXTENSION *ext = X509_get_ext(cert, idx);
+    const STACK_OF(X509_EXTENSION) *exts = X509_get0_extensions(cert);
+    X509_EXTENSION *ext = sk_X509_EXTENSION_value(exts, idx);
     if (!ext)
         return -1;
 
-    ASN1_OCTET_STRING *val = X509_EXTENSION_get_data(ext);
+    const ASN1_OCTET_STRING *val = X509_EXTENSION_get_data(ext);
     if (!val)
         return -1;
 
     *data_out = ASN1_STRING_get0_data(val);
     *len_out  = (size_t)ASN1_STRING_length(val);
     return 0;
+}
+
+static int cert_time_cmp(const ASN1_TIME *value, time_t now)
+{
+    /* Match the RFC 5280 format required by X509_cmp_current_time(). */
+    if (!value)
+        return -2;
+
+    int type = ASN1_STRING_type(value);
+    int len = ASN1_STRING_length(value);
+    const unsigned char *data = ASN1_STRING_get0_data(value);
+
+    if (!data ||
+        !((type == V_ASN1_UTCTIME && len == 13) ||
+          (type == V_ASN1_GENERALIZEDTIME && len == 15)) ||
+        data[len - 1] != 'Z')
+        return -2;
+
+    for (int i = 0; i < len - 1; i++) {
+        if (data[i] < '0' || data[i] > '9')
+            return -2;
+    }
+
+    return ASN1_TIME_cmp_time_t(value, now);
+}
+
+static bool cert_is_current(const X509 *cert, time_t now)
+{
+    if (now == (time_t)-1)
+        return false;
+
+    int start = cert_time_cmp(X509_get0_notBefore(cert), now);
+    int end = cert_time_cmp(X509_get0_notAfter(cert), now);
+
+    /* -2 means malformed time. Accept notBefore but exclude notAfter. */
+    return (start == -1 || start == 0) && end == 1;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1118,19 +1156,30 @@ s4u_lookup_user_by_cn(krb5_context kcontext,
     ret = cert_get_pkinit_san_principal(kcontext, cert, &user_princ);
     if (ret != 0) {
         /* Fall back to Subject CN */
-        X509_NAME *subj = X509_get_subject_name(cert);
-        char cn_buf[256] = { 0 };
+        const X509_NAME *subj = X509_get_subject_name(cert);
+        char cn_buf[256];
 
         if (!subj) {
             krb5_klog_syslog(LOG_ERR, "S4U X.509: cert has no Subject");
             return KRB5KDC_ERR_PREAUTH_FAILED;
         }
-        if (X509_NAME_get_text_by_NID(subj, NID_commonName,
-                                       cn_buf, sizeof(cn_buf)) <= 0) {
+        int idx = X509_NAME_get_index_by_NID(subj, NID_commonName, -1);
+        const X509_NAME_ENTRY *entry = X509_NAME_get_entry(subj, idx);
+        const ASN1_STRING *cn = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+        int cn_len = cn ? ASN1_STRING_length(cn) : 0;
+
+        if (cn_len <= 0) {
             krb5_klog_syslog(LOG_ERR,
                              "S4U X.509: no PKINIT SAN and no Subject CN");
             return KRB5KDC_ERR_PREAUTH_FAILED;
         }
+
+        /* Preserve the raw bytes and truncation of the old text accessor. */
+        size_t len = (size_t)cn_len;
+        if (len >= sizeof(cn_buf))
+            len = sizeof(cn_buf) - 1;
+        memcpy(cn_buf, ASN1_STRING_get0_data(cn), len);
+        cn_buf[len] = '\0';
 
         const krb5_data *realm = krb5_princ_realm(kcontext, hint_princ);
         ret = krb5_build_principal(kcontext, &user_princ,
@@ -1805,8 +1854,7 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
     }
 
     /* Reject expired or not-yet-valid certificates */
-    if (X509_cmp_current_time(X509_get_notBefore(cert)) >= 0 ||
-        X509_cmp_current_time(X509_get_notAfter(cert)) <= 0) {
+    if (!cert_is_current(cert, time(NULL))) {
         krb5_klog_syslog(LOG_ERR,
                          "S4U X.509: attestation cert is outside validity period");
         ret = KRB5KDC_ERR_CERTIFICATE_MISMATCH;
