@@ -752,6 +752,21 @@ static void test_derive_attestation_key_p256(void **state)
     EVP_PKEY_free(pkey_ed);
 }
 
+static int set_cert_cn(X509 *cert, bool issuer, const char *cn)
+{
+    X509_NAME *name = X509_NAME_new();
+    int ok = 0;
+
+    if (name && X509_NAME_add_entry_by_NID(name, NID_commonName, MBSTRING_UTF8,
+                                          (const unsigned char *)cn,
+                                          -1, -1, 0)) {
+        ok = issuer ? X509_set_issuer_name(cert, name)
+                    : X509_set_subject_name(cert, name);
+    }
+    X509_NAME_free(name);
+    return ok;
+}
+
 /* Smoke-test: create a fresh P-256 key (as the SSH server would), sign a
  * minimal X.509 certificate with it, then verify the signature. */
 static void test_p256_sign_verify(void **state)
@@ -769,12 +784,8 @@ static void test_p256_sign_verify(void **state)
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(cert), 0);
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
-    X509_NAME_add_entry_by_NID(X509_get_subject_name(cert),
-                                NID_commonName, MBSTRING_UTF8,
-                                (unsigned char *)"test", 4, -1, 0);
-    X509_NAME_add_entry_by_NID(X509_get_issuer_name(cert),
-                                NID_commonName, MBSTRING_UTF8,
-                                (unsigned char *)"test", 4, -1, 0);
+    assert_int_equal(set_cert_cn(cert, false, "test"), 1);
+    assert_int_equal(set_cert_cn(cert, true, "test"), 1);
 
     /* Set an ephemeral P-256 subject public key (distinct from signing key) */
     EVP_PKEY *subject_key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -1140,14 +1151,8 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
 
     /* Issuer CN = host principal, Subject CN = user (→ user lookup) */
-    X509_NAME_add_entry_by_NID(X509_get_issuer_name(cert),
-                                NID_commonName, MBSTRING_UTF8,
-                                (unsigned char *)principal,
-                                (int)strlen(principal), -1, 0);
-    X509_NAME_add_entry_by_NID(X509_get_subject_name(cert),
-                                NID_commonName, MBSTRING_UTF8,
-                                (unsigned char *)user, (int)strlen(user),
-                                -1, 0);
+    if (!set_cert_cn(cert, true, principal) || !set_cert_cn(cert, false, user))
+        goto done;
 
     /* Subject SPKI: user's registered public key (publickey auth) or ephemeral */
     {
@@ -1278,6 +1283,28 @@ static void test_get_s4u_x509_principal_bad_cert_der(void **state)
     assert_null(entry);
 }
 
+static void test_cert_is_current(void **state)
+{
+    (void)state;
+    const time_t start = 1700000000;
+    const time_t end = start + 60;
+    X509 *cert = X509_new();
+    assert_non_null(cert);
+
+    assert_non_null(ASN1_TIME_set(X509_getm_notBefore(cert), start));
+    assert_non_null(ASN1_TIME_set(X509_getm_notAfter(cert), end));
+    assert_false(cert_is_current(cert, start - 1));
+    assert_true(cert_is_current(cert, start));
+    assert_true(cert_is_current(cert, end - 1));
+    assert_false(cert_is_current(cert, end));
+
+    /* ASN.1 permits offsets, but RFC 5280 requires UTC with a Z suffix. */
+    assert_int_equal(ASN1_STRING_set(X509_getm_notAfter(cert),
+                                     "231114221420+0000", -1), 1);
+    assert_false(cert_is_current(cert, start));
+    X509_free(cert);
+}
+
 static void test_get_s4u_x509_principal_missing_extension(void **state)
 {
     /*
@@ -1299,10 +1326,8 @@ static void test_get_s4u_x509_principal_missing_extension(void **state)
     X509_gmtime_adj(X509_getm_notBefore(cert), 0);
     X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
 
-    X509_NAME *name = X509_get_subject_name(cert);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               (const unsigned char *)"testhost", -1, -1, 0);
-    X509_set_issuer_name(cert, name);
+    assert_int_equal(set_cert_cn(cert, false, "testhost"), 1);
+    assert_int_equal(set_cert_cn(cert, true, "testhost"), 1);
     X509_set_pubkey(cert, pkey);
     X509_sign(cert, pkey, NULL);  /* Ed25519 ignores the md arg */
 
@@ -1575,9 +1600,7 @@ static void test_ssh_s4u_verify_context_mismatch(void **state)
     /* Build a minimal cert whose Subject CN is "alice" */
     X509 *cert = X509_new();
     assert_non_null(cert);
-    X509_NAME_add_entry_by_NID(X509_get_subject_name(cert),
-                                NID_commonName, MBSTRING_UTF8,
-                                (unsigned char *)"alice", 5, -1, 0);
+    assert_int_equal(set_cert_cn(cert, false, "alice"), 1);
 
     /* Hint principal is "bob@EXAMPLE.COM" — different from cert CN */
     krb5_principal hint = NULL;
@@ -1629,6 +1652,7 @@ int main(void)
         cmocka_unit_test(test_verify_binding_signature_wrong_kvno),
         /* ssh_s4u_verify_context */
         cmocka_unit_test(test_ssh_s4u_verify_context_mismatch),
+        cmocka_unit_test(test_cert_is_current),
         /* ipadb_get_s4u_x509_principal */
         cmocka_unit_test(test_get_s4u_x509_principal_as_req_path),
         cmocka_unit_test(test_get_s4u_x509_principal_null_context),
