@@ -489,3 +489,144 @@ done:
 
     return ret;
 }
+
+X509 *
+s4u_x509_cert_new(const char *issuer, const char *user,
+                  EVP_PKEY *subject_key, int fips_mode)
+{
+    X509 *cert = X509_new();
+    EVP_PKEY *epkey = NULL;
+
+    if (!cert) {
+        return NULL;
+    }
+
+    X509_set_version(cert, X509_VERSION_3);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+    X509_gmtime_adj(X509_getm_notBefore(cert), 0);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+
+    /* Issuer CN = service principal, Subject name = user (no SAN). */
+    if (!set_cert_name(cert, true, issuer) ||
+        !set_cert_name(cert, false, user)) {
+        goto fail;
+    }
+
+    /* Use the supplied subject key or generate an ephemeral key. */
+    if (!subject_key) {
+        epkey = fips_mode
+            ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256")
+            : EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+        subject_key = epkey;
+    }
+
+    if (!subject_key) {
+        goto fail;
+    }
+
+    X509_set_pubkey(cert, subject_key);
+    EVP_PKEY_free(epkey);
+    return cert;
+
+fail:
+    EVP_PKEY_free(epkey);
+    X509_free(cert);
+    return NULL;
+}
+
+int
+s4u_x509_cert_add_issuer_binding(X509 *cert,
+                                 EVP_PKEY *derived_key,
+                                 EVP_PKEY *service_key,
+                                 const char *service_type,
+                                 const char *principal,
+                                 krb5_enctype enctype, uint32_t kvno,
+                                 const char *binding_label, int fips_mode)
+{
+    KERBEROS_SERVICE_ISSUER_BINDING *ib = NULL;
+    X509_PUBKEY *spki = NULL;
+    ASN1_OCTET_STRING *binding = NULL;
+    unsigned char *ib_der = NULL;
+    int ib_len;
+    int ret = -1;
+
+    if (X509_PUBKEY_set(&spki, service_key) != 1) {
+        goto done;
+    }
+
+    ib = KERBEROS_SERVICE_ISSUER_BINDING_new();
+    if (!ib ||
+        !ASN1_INTEGER_set(ib->version, 0) ||
+        !ASN1_STRING_set(ib->service_type, service_type,
+                         (int)strlen(service_type)) ||
+        !ASN1_STRING_set(ib->principal, principal, (int)strlen(principal)) ||
+        !ASN1_INTEGER_set(ib->enctype, (long)enctype) ||
+        !ASN1_INTEGER_set(ib->kvno, (long)kvno)) {
+        goto done;
+    }
+
+    X509_ALGOR_set0(ib->sig_alg,
+                    OBJ_nid2obj(fips_mode ? NID_ecdsa_with_SHA256
+                                          : NID_ED25519),
+                    V_ASN1_UNDEF, NULL);
+
+    X509_PUBKEY_free(ib->service_key);
+    ib->service_key = spki;
+    spki = NULL;
+
+    binding = sign_binding(derived_key, ib->service_key,
+                           binding_label, principal, kvno);
+    if (!binding) {
+        goto done;
+    }
+
+    ASN1_OCTET_STRING_free(ib->binding);
+    ib->binding = binding;
+    binding = NULL;
+
+    ib_len = i2d_KERBEROS_SERVICE_ISSUER_BINDING(ib, &ib_der);
+    if (!ib_der || ib_len <= 0) {
+        goto done;
+    }
+
+    ret = add_raw_extension(cert, OID_KERBEROS_SERVICE_ISSUER_BINDING, 0,
+                            ib_der, ib_len);
+
+done:
+    OPENSSL_free(ib_der);
+    X509_PUBKEY_free(spki);
+    KERBEROS_SERVICE_ISSUER_BINDING_free(ib);
+    ASN1_OCTET_STRING_free(binding);
+    return ret;
+}
+
+unsigned char *
+s4u_x509_cert_sign_and_encode(X509 *cert, EVP_PKEY *key,
+                              int fips_mode, int *der_len_out)
+{
+    unsigned char *der;
+    unsigned char *p;
+    int len;
+
+    *der_len_out = 0;
+
+    /* Ed25519 uses an implicit digest; P-256 requires SHA-256. */
+    if (X509_sign(cert, key, fips_mode ? EVP_sha256() : NULL) <= 0) {
+        return NULL;
+    }
+
+    len = i2d_X509(cert, NULL);
+    if (len <= 0) {
+        return NULL;
+    }
+
+    der = malloc((size_t)len);
+    if (!der) {
+        return NULL;
+    }
+
+    p = der;
+    i2d_X509(cert, &p);
+    *der_len_out = len;
+    return der;
+}
