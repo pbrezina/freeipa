@@ -247,7 +247,13 @@ class _krb5_data(ctypes.Structure):  # noqa
 
 class krb5_principal_data(ctypes.Structure):  # noqa
     """krb5/krb5.h struct krb5_principal_data"""
-    _fields_ = []
+    _fields_ = [
+        ("magic", krb5_magic),
+        ("realm", _krb5_data),
+        ("data", ctypes.POINTER(_krb5_data)),
+        ("length", krb5_int32),
+        ("type", krb5_int32),
+    ]
 
 
 class _krb5_keyblock(ctypes.Structure):  # noqa
@@ -356,6 +362,52 @@ krb5_parse_name.argtypes = (krb5_context, ctypes.c_char_p,
                             ctypes.POINTER(krb5_principal), )
 krb5_parse_name.restype = krb5_error_code
 krb5_parse_name.errcheck = krb5_errcheck
+
+KRB5_PRINCIPAL_PARSE_NO_REALM = 0x1  # Error if the name contains a realm
+KRB5_PRINCIPAL_PARSE_NO_DEF_REALM = 0x10  # Do not supply a default realm
+krb5_parse_name_flags = LIBKRB5.krb5_parse_name_flags
+krb5_parse_name_flags.argtypes = (krb5_context, ctypes.c_char_p, krb5_flags,
+                                  ctypes.POINTER(krb5_principal))
+krb5_parse_name_flags.restype = krb5_error_code
+krb5_parse_name_flags.errcheck = krb5_errcheck
+
+
+def parse_principal(principal: str) -> Principal:
+    """Parse Kerberos principal text without supplying a default realm."""
+    if "\0" in principal:
+        raise ValueError("Kerberos principal contains a NUL")
+
+    context = krb5_context()
+    parsed = krb5_principal()
+
+    def decode(data):
+        # ctypes returns a C string; verify that it did not stop early.
+        value = data.data or b""
+        if len(value) != data.length:
+            raise ValueError("Kerberos principal contains a NUL")
+        return value.decode("utf-8")
+
+    krb5_init_context(ctypes.byref(context))
+    try:
+        name = principal.encode("utf-8")
+        krb5_parse_name_flags(context, name, KRB5_PRINCIPAL_PARSE_NO_DEF_REALM,
+                              ctypes.byref(parsed))
+        result = parsed.contents
+        realm = decode(result.realm)
+        components = tuple(decode(result.data[i]) for i in range(result.length))
+        if not realm:
+            # Distinguish an omitted realm from an explicit empty one.
+            krb5_free_principal(context, parsed)
+            parsed = krb5_principal()
+            krb5_parse_name_flags(context, name, KRB5_PRINCIPAL_PARSE_NO_REALM,
+                                  ctypes.byref(parsed))
+        return Principal(components, realm or None)
+    except KRB5Error as e:
+        raise ValueError("Invalid Kerberos principal") from e
+    finally:
+        krb5_free_principal(context, parsed)
+        krb5_free_context(context)
+
 
 krb5_cc_set_config = LIBKRB5.krb5_cc_set_config
 krb5_cc_set_config.argtypes = (krb5_context, krb5_ccache, krb5_principal,
