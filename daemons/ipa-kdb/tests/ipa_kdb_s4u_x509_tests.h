@@ -34,6 +34,17 @@
 
 extern struct ipadb_context g_fake_ctx;
 
+extern const char *g_expected_principal;
+extern unsigned int g_expected_flags;
+extern krb5_db_entry *g_last_freed_entry;
+
+void mock_wi_owner_search(int count);
+
+void mock_wi_owner(krb5_db_entry *owner, const char *principal,
+                   unsigned int flags, bool canonical);
+
+void s4u_x509_test_ssh_reuse(krb5_const_principal principal, int fips_mode);
+
 size_t tder_wrap(unsigned char *out, int tag,
                  const unsigned char *content, size_t clen);
 size_t tder_sequence(unsigned char *out,

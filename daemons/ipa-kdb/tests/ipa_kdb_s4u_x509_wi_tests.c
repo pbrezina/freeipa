@@ -264,6 +264,9 @@ static void run_workload_identity_pipeline(const char *service, int fips_mode)
     assert_null(user_s4u.ssh_key_fingerprint);
     assert_null(user_s4u.ssh_client_address);
 
+    /* A fresh SSH attestation must retain this exact issued principal. */
+    s4u_x509_test_ssh_reuse(entry_out->princ, fips_mode);
+
     OPENSSL_free(service_spki_der);
     free(cert_der);
     EVP_PKEY_free(service_key);
@@ -848,6 +851,423 @@ static void test_workload_identity_realm_discovery(void **state)
     krb5_free_context(context);
 }
 
+#define WI_TEST_NAME "BOT-123456-aZ8m2Q7vR0xK9bNc"
+
+struct wi_test_state {
+    krb5_context context;
+    krb5_principal wi_princ;
+    krb5_db_entry user;
+    struct ipadb_e_data ied;
+    struct ipadb_s4u_data s4u;
+};
+
+static int wi_test_setup(void **state)
+{
+    struct wi_test_state *test = calloc(1, sizeof(*test));
+
+    assert_non_null(test);
+    assert_int_equal(krb5_init_context(&test->context), 0);
+    assert_int_equal(
+        krb5_parse_name(test->context, WI_TEST_NAME "@EXAMPLE.COM",
+                        &test->wi_princ), 0);
+    assert_int_equal(krb5_parse_name(test->context, "alice@EXAMPLE.COM",
+                                     &test->user.princ), 0);
+
+    test->ied.magic = IPA_E_DATA_MAGIC;
+    test->ied.ipa_user = true;
+    test->ied.entry_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com";
+    test->ied.user = "alice";
+    test->ied.s4u = &test->s4u;
+    test->user.e_data = (krb5_octet *)&test->ied;
+    test->user.max_life = 600;
+
+    g_last_freed_entry = NULL;
+    g_expected_principal = NULL;
+    *state = test;
+
+    return 0;
+}
+
+static int wi_test_teardown(void **state)
+{
+    struct wi_test_state *test = *state;
+
+    assert_null(g_expected_principal);
+
+    krb5_free_principal(test->context, test->wi_princ);
+    krb5_free_principal(test->context, test->user.princ);
+    krb5_free_context(test->context);
+    free(test);
+
+    return 0;
+}
+
+static void test_wi_owner_resolution(void **state)
+{
+    struct wi_test_state *test = *state;
+    const unsigned int flags = KRB5_KDB_FLAG_CLIENT;
+    krb5_db_entry *out = NULL;
+
+    mock_wi_owner(&test->user, "alice@EXAMPLE.COM", flags, true);
+
+    assert_int_equal(
+        ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                        flags, &out), 0);
+    assert_ptr_equal(out, &test->user);
+    assert_true(krb5_principal_compare(test->context, out->princ,
+                                       test->wi_princ));
+    assert_ptr_equal(out->e_data, &test->ied);
+    assert_string_equal(test->ied.user, "alice");
+    assert_int_equal(out->max_life, 600);
+    assert_null(g_last_freed_entry);
+}
+
+static void test_wi_owner_principal_fallback(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_db_entry *out = NULL;
+
+    mock_wi_owner(&test->user, "alice@EXAMPLE.COM",
+                  KRB5_KDB_FLAG_CLIENT, false);
+
+    assert_int_equal(
+        ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                        KRB5_KDB_FLAG_CLIENT, &out), 0);
+    assert_ptr_equal(out, &test->user);
+    assert_true(krb5_principal_compare(test->context, out->princ,
+                                       test->wi_princ));
+}
+
+static void test_wi_invalid_names(void **state)
+{
+    struct wi_test_state *test = *state;
+    const char *invalid[] = {
+        "alice@EXAMPLE.COM",
+        WI_TEST_NAME "@FOREIGN.COM",
+        WI_TEST_NAME "/extra@EXAMPLE.COM",
+        "BOT-@EXAMPLE.COM",
+        "BOT-123456@EXAMPLE.COM",
+        "BOT-123456-@EXAMPLE.COM",
+        "BOT-123456-0123456789abcde@EXAMPLE.COM",
+        "BOT-123456-0123456789abcdef0@EXAMPLE.COM",
+        "BOT-123456-0123456789abcde_@EXAMPLE.COM",
+        "BOT-123456-0123456789abcde-@EXAMPLE.COM",
+        "BOT-0-0123456789abcdef@EXAMPLE.COM",
+        "BOT-01-0123456789abcdef@EXAMPLE.COM",
+        "BOT--1-0123456789abcdef@EXAMPLE.COM",
+        "BOT-+1-0123456789abcdef@EXAMPLE.COM",
+        "BOT- 1-0123456789abcdef@EXAMPLE.COM",
+        "BOT-1x-0123456789abcdef@EXAMPLE.COM",
+        "BOT-4294967295-0123456789abcdef@EXAMPLE.COM",
+        "BOT-4294967296-0123456789abcdef@EXAMPLE.COM",
+        "BOT-12345678901-0123456789abcdef@EXAMPLE.COM",
+    };
+    krb5_db_entry *out = NULL;
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        krb5_principal principal = NULL;
+
+        assert_int_equal(krb5_parse_name(test->context, invalid[i],
+                                         &principal), 0);
+
+        will_return(ipadb_get_context, &g_fake_ctx);
+
+        assert_int_equal(
+            ipadb_resolve_workload_identity(
+                test->context, principal, KRB5_KDB_FLAG_CLIENT, &out),
+            KRB5_KDB_NOENTRY);
+        assert_null(out);
+
+        krb5_free_principal(test->context, principal);
+    }
+
+    /* Principal components are length-counted, not C strings. */
+    krb5_principal principal = NULL;
+    const char name[] = "BOT-123456-0123456789abcde\0";
+
+    assert_int_equal(
+        krb5_build_principal_ext(test->context, &principal, 11U, "EXAMPLE.COM",
+                                 (unsigned int)sizeof(name) - 1, name, 0U), 0);
+
+    will_return(ipadb_get_context, &g_fake_ctx);
+
+    assert_int_equal(
+        ipadb_resolve_workload_identity(test->context, principal,
+                                        KRB5_KDB_FLAG_CLIENT, &out),
+        KRB5_KDB_NOENTRY);
+    assert_null(out);
+
+    krb5_free_principal(test->context, principal);
+}
+
+static void test_wi_missing_or_ambiguous_owner(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_db_entry *out = NULL;
+
+    for (int count = 0; count <= 2; count += 2) {
+        mock_wi_owner_search(count);
+
+        assert_int_equal(
+            ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                            KRB5_KDB_FLAG_CLIENT, &out),
+            KRB5_KDB_NOENTRY);
+        assert_null(out);
+    }
+}
+
+static void test_wi_lookup_failure(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_db_entry *out = NULL;
+
+    will_return(ipadb_get_context, &g_fake_ctx);
+    expect_string(ipadb_simple_search, basedn,
+                  "cn=users,cn=accounts,dc=example,dc=com");
+    expect_string(ipadb_simple_search, filter,
+                  "(&(objectClass=posixAccount)(uidNumber=123456))");
+    will_return(ipadb_simple_search, NULL);
+    will_return(ipadb_simple_search, KRB5_KDB_SERVER_INTERNAL_ERR);
+
+    assert_int_equal(
+        ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                        KRB5_KDB_FLAG_CLIENT, &out),
+        KRB5_KDB_SERVER_INTERNAL_ERR);
+    assert_null(out);
+}
+
+static void test_wi_invalid_owner_principal(void **state)
+{
+    struct wi_test_state *test = *state;
+    const char *invalid[] = {
+        "alice@FOREIGN.COM", "HTTP/host@EXAMPLE.COM",
+        WI_TEST_NAME "@EXAMPLE.COM",
+    };
+    krb5_db_entry *out = NULL;
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        mock_wi_owner_search(1);
+        will_return(ldap_first_entry, (LDAPMessage *)1);
+        will_return(ldap_get_dn, test->ied.entry_dn);
+        expect_string(ipadb_ldap_attr_to_str, attrname, "krbCanonicalName");
+        will_return(ipadb_ldap_attr_to_str, invalid[i]);
+
+        assert_int_equal(
+            ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                            KRB5_KDB_FLAG_CLIENT, &out),
+            KRB5_KDB_NOENTRY);
+        assert_null(out);
+    }
+}
+
+static void test_wi_ineligible_owner(void **state)
+{
+    struct wi_test_state *test = *state;
+    const krb5_error_code errors[] = {
+        KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN, KRB5KDC_ERR_CLIENT_REVOKED,
+        KRB5KDC_ERR_NAME_EXP, KRB5_KDB_NOENTRY,
+    };
+
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        krb5_db_entry *out = NULL;
+
+        mock_wi_owner(&test->user, "alice@EXAMPLE.COM",
+                      KRB5_KDB_FLAG_CLIENT, true);
+        test->ied.ipa_user = i != 0;
+        test->user.attributes = i == 1 ? KRB5_KDB_DISALLOW_ALL_TIX : 0;
+        test->user.expiration = i == 2 ? 1 : 0;
+        if (i == 3) {
+            test->ied.entry_dn = "uid=bob,cn=users,cn=accounts,dc=example,dc=com";
+        }
+
+        assert_int_equal(
+            ipadb_resolve_workload_identity(test->context, test->wi_princ,
+                                            KRB5_KDB_FLAG_CLIENT, &out),
+            errors[i]);
+        assert_null(out);
+        assert_ptr_equal(g_last_freed_entry, &test->user);
+    }
+}
+
+static void test_wi_realm_discovery(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, WI_TEST_NAME), 1);
+
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_NOENTRY);
+    will_return(ipadb_get_context, &g_fake_ctx);
+    will_return(ipadb_get_context, &g_fake_ctx);
+
+    assert_int_equal(
+        s4u_lookup_cert_user(
+            test->context, cert, test->wi_princ,
+            KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_REFERRAL_OK, &out, &ied),
+        KRB5KDC_ERR_PREAUTH_REQUIRED);
+    assert_null(out);
+    assert_null(ied);
+
+    X509_free(cert);
+}
+
+static void test_wi_hint_mismatch(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+    krb5_principal other_wi_princ = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, WI_TEST_NAME), 1);
+    assert_int_equal(
+        krb5_parse_name(test->context,
+                        "BOT-123456-abcdef0123456789@EXAMPLE.COM",
+                        &other_wi_princ), 0);
+
+    krb5_principal hints[] = { test->user.princ, other_wi_princ };
+
+    for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+        assert_int_equal(
+            s4u_lookup_cert_user(test->context, cert, hints[i],
+                                 KRB5_KDB_FLAG_CLIENT, &out, &ied),
+            KRB5KDC_ERR_CLIENT_NAME_MISMATCH);
+        assert_null(out);
+    }
+
+    krb5_free_principal(test->context, other_wi_princ);
+    X509_free(cert);
+}
+
+static void test_wi_stored_alias_precedence(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, WI_TEST_NAME), 1);
+
+    will_return(ipadb_get_principal, &test->user);
+
+    assert_int_equal(
+        s4u_lookup_cert_user(test->context, cert, test->wi_princ,
+                             KRB5_KDB_FLAG_CLIENT, &out, &ied), 0);
+    assert_ptr_equal(out, &test->user);
+    assert_ptr_equal(ied, &test->ied);
+    assert_false(krb5_principal_compare(test->context, out->princ,
+                                        test->wi_princ));
+
+    X509_free(cert);
+}
+
+static void test_wi_stored_directory_error(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, WI_TEST_NAME), 1);
+
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_SERVER_INTERNAL_ERR);
+
+    assert_int_equal(
+        s4u_lookup_cert_user(test->context, cert, test->wi_princ,
+                             KRB5_KDB_FLAG_CLIENT, &out, &ied),
+        KRB5_KDB_SERVER_INTERNAL_ERR);
+    assert_null(out);
+
+    X509_free(cert);
+}
+
+static void test_wi_ordinary_prefix(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_principal hint = NULL;
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, "BOT-operator"), 1);
+    assert_int_equal(krb5_parse_name(test->context, "BOT-operator@EXAMPLE.COM",
+                                     &hint), 0);
+
+    will_return(ipadb_get_principal, &test->user);
+
+    assert_int_equal(s4u_lookup_cert_user(test->context, cert, hint,
+                                          KRB5_KDB_FLAG_CLIENT,
+                                          &out, &ied), 0);
+    assert_ptr_equal(out, &test->user);
+
+    krb5_free_principal(test->context, hint);
+    X509_free(cert);
+}
+
+static void test_wi_foreign_referral(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+    krb5_data component = {
+        .data = WI_TEST_NAME, .length = sizeof(WI_TEST_NAME) - 1,
+    };
+
+    assert_non_null(cert);
+    add_pkinit_san(cert, "FOREIGN.COM", &component, 1);
+    krb5_free_principal(test->context, test->user.princ);
+    assert_int_equal(
+        krb5_parse_name(test->context, WI_TEST_NAME "@FOREIGN.COM",
+                        &test->user.princ), 0);
+    test->user.e_data = NULL; /* Ordinary thin referral, not virtual mapping. */
+
+    will_return(ipadb_get_principal, &test->user);
+
+    assert_int_equal(
+        s4u_lookup_cert_user(
+            test->context, cert, test->wi_princ,
+            KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_REFERRAL_OK, &out, &ied),
+        0);
+    assert_ptr_equal(out, &test->user);
+    assert_null(ied);
+
+    X509_free(cert);
+}
+
+static void test_wi_missing_original_no_dtv(void **state)
+{
+    struct wi_test_state *test = *state;
+    X509 *cert = X509_new();
+    krb5_db_entry *out = NULL;
+    struct ipadb_e_data *ied = NULL;
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, WI_TEST_NAME), 1);
+
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_NOENTRY);
+    will_return(ipadb_get_context, &g_fake_ctx);
+    mock_wi_owner_search(0);
+
+    assert_int_equal(
+        s4u_lookup_cert_user(test->context, cert, test->wi_princ,
+                             KRB5_KDB_FLAG_CLIENT, &out, &ied),
+        KRB5_KDB_NOENTRY);
+    assert_null(out);
+
+    X509_free(cert);
+}
+
 const struct CMUnitTest *
 s4u_x509_wi_tests(size_t *count)
 {
@@ -872,6 +1292,34 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_make_wi_lookup_failure),
 
         cmocka_unit_test(test_workload_identity_realm_discovery),
+        cmocka_unit_test_setup_teardown(test_wi_owner_resolution,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_owner_principal_fallback,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_invalid_names,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_missing_or_ambiguous_owner,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_lookup_failure,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_invalid_owner_principal,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_ineligible_owner,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_realm_discovery,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_hint_mismatch,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_stored_alias_precedence,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_stored_directory_error,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_ordinary_prefix,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_foreign_referral,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_missing_original_no_dtv,
+                                        wi_test_setup, wi_test_teardown),
     };
 
     *count = sizeof(tests) / sizeof(tests[0]);

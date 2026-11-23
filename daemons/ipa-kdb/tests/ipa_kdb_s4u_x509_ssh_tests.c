@@ -483,7 +483,8 @@ done:
     return cert_der;
 }
 
-static void run_full_pipeline_test(int fips_mode)
+static void run_full_pipeline_test(int fips_mode,
+                                   krb5_const_principal workload)
 {
     /*
      * Fixed test vectors — all deterministic so the test is reproducible.
@@ -510,6 +511,7 @@ static void run_full_pipeline_test(int fips_mode)
     char user[301];
     const krb5_enctype enctype = 18;  /* AES256-CTS-HMAC-SHA1-96 */
     const uint32_t kvno = 1;
+    const char *auth_method = workload ? "gssapi" : "publickey";
 
     static const unsigned char user_seed[32] = {
         0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
@@ -529,9 +531,20 @@ static void run_full_pipeline_test(int fips_mode)
     krb5_data user_ssh_key_data = { 0 };
     krb5_db_entry *entry_out = NULL;
 
-    /* Long enough to detect any truncation in the no-SAN fallback. */
-    memset(user, 'u', sizeof(user) - 1);
-    user[sizeof(user) - 1] = '\0';
+    assert_int_equal(krb5_init_context(&kctx), 0);
+
+    if (workload) {
+        const krb5_data *name = krb5_princ_component(kctx, workload, 0);
+
+        assert_true(name->length < sizeof(user));
+
+        memcpy(user, name->data, name->length);
+        user[name->length] = '\0';
+    } else {
+        /* Long enough to detect any truncation in the no-SAN fallback. */
+        memset(user, 'u', sizeof(user) - 1);
+        user[sizeof(user) - 1] = '\0';
+    }
 
     /*
      * Generate the user's Ed25519 SSH key (deterministic seed) so the cert's
@@ -556,7 +569,7 @@ static void run_full_pipeline_test(int fips_mode)
         enctype, kvno,
         hostname, realm,
         user,
-        "publickey",
+        auth_method,
         session_id, sizeof(session_id),
         "SHA256:AAABBBCCC=",
         "192.168.1.100:22",
@@ -655,6 +668,16 @@ static void run_full_pipeline_test(int fips_mode)
     memset(&fake_user_entry, 0, sizeof(fake_user_entry));
     fake_user_entry.e_data = (krb5_octet *)&user_ied;
 
+    if (workload) {
+        /* Simulate a fresh LDAP entry, not the previously issued WI entry. */
+        user_ied.ipa_user = true;
+        user_ied.entry_dn =
+            "uid=alice,cn=users,cn=accounts,dc=example,dc=com";
+
+        assert_int_equal(krb5_parse_name(kctx, "alice@EXAMPLE.COM",
+                                         &fake_user_entry.princ), 0);
+    }
+
     /* ---- Set up cmocka mock return values (in call order) ---- */
 
     will_return(ipadb_get_context, &g_fake_ctx);
@@ -663,11 +686,15 @@ static void run_full_pipeline_test(int fips_mode)
     /* key decryption */
     will_return(krb5_dbe_decrypt_key_data, &test_keyblock);
     /* user principal lookup */
-    will_return(ipadb_get_principal, &fake_user_entry);
-
-    /* ---- Initialize a real krb5 context for principal operations ---- */
-
-    assert_int_equal(krb5_init_context(&kctx), 0);
+    if (workload) {
+        will_return(ipadb_get_principal, NULL);
+        will_return(ipadb_get_principal, KRB5_KDB_NOENTRY);
+        will_return(ipadb_get_context, &g_fake_ctx);
+        mock_wi_owner(&fake_user_entry, "alice@EXAMPLE.COM",
+                      KRB5_KDB_FLAG_CLIENT, true);
+    } else {
+        will_return(ipadb_get_principal, &fake_user_entry);
+    }
 
     /* The TGS request hint must match the whole Subject name. */
     assert_int_equal(
@@ -700,12 +727,20 @@ static void run_full_pipeline_test(int fips_mode)
     assert_string_equal(ied->s4u->service_type, "ssh");
     assert_non_null(ied->s4u->auth_methods);
     assert_non_null(ied->s4u->auth_methods[0]);
-    assert_string_equal(ied->s4u->auth_methods[0], "publickey");
+    assert_string_equal(ied->s4u->auth_methods[0], auth_method);
     assert_null(ied->s4u->auth_methods[1]);
     assert_non_null(ied->s4u->ssh_key_fingerprint);
     assert_string_equal(ied->s4u->ssh_key_fingerprint, "SHA256:AAABBBCCC=");
     assert_non_null(ied->s4u->ssh_client_address);
     assert_string_equal(ied->s4u->ssh_client_address, "192.168.1.100:22");
+
+    if (workload) {
+        assert_true(krb5_principal_compare(kctx, workload, entry_out->princ));
+        assert_ptr_equal(entry_out->e_data, &user_ied);
+        assert_string_equal(user_ied.entry_dn,
+                            "uid=alice,cn=users,cn=accounts,dc=example,dc=com");
+        assert_null(g_expected_principal);
+    }
 
     /* ---- Cleanup ---- */
 
@@ -721,6 +756,7 @@ static void run_full_pipeline_test(int fips_mode)
     free(cert_der);
     EVP_PKEY_free(host_privkey);
     EVP_PKEY_free(user_privkey);
+    krb5_free_principal(kctx, fake_user_entry.princ);
     krb5_free_principal(kctx, hint_princ);
     krb5_free_context(kctx);
 }
@@ -729,14 +765,19 @@ static void test_get_s4u_x509_principal_full_pipeline(void **state)
 {
     (void)state;
 
-    run_full_pipeline_test(0);
+    run_full_pipeline_test(0, NULL);
 }
 
 static void test_get_s4u_x509_principal_full_pipeline_fips(void **state)
 {
     (void)state;
 
-    run_full_pipeline_test(1);
+    run_full_pipeline_test(1, NULL);
+}
+
+void s4u_x509_test_ssh_reuse(krb5_const_principal principal, int fips_mode)
+{
+    run_full_pipeline_test(fips_mode, principal);
 }
 
 /* ------------------------------------------------------------------ *
