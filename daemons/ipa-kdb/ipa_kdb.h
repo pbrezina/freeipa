@@ -349,6 +349,12 @@ bool ipadb_is_workload_identity_principal(krb5_context context,
 
 krb5_error_code ipadb_make_workload_identity_principal(krb5_context context,
                                                        krb5_db_entry *entry);
+
+/* Resolve after a stored-principal miss in certificate-attestation lookup.
+ * Preserve the requested workload name while loading its original user. */
+krb5_error_code ipadb_resolve_workload_identity(
+    krb5_context context, krb5_const_principal principal,
+    unsigned int flags, krb5_db_entry **entry_out);
 #endif
 
 krb5_error_code ipadb_get_principal(krb5_context kcontext,

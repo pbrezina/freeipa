@@ -471,6 +471,44 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
         return self.master.run_command(
             ['python3', '-c', script], raiseonerr=raiseonerr)
 
+    def test_ordinary_bot_prefix(self):
+        """A BOT- prefix alone must not intercept ordinary AS or SSH lookup."""
+        user = 'bot-wiordinary'
+        password = ipa_generate_password()
+
+        tasks.kinit_admin(self.master)
+        tasks.create_active_user(
+            self.master, user, password=password,
+            first='Ordinary', last='Prefix',
+        )
+
+        try:
+            script = textwrap.dedent(f"""\
+                import subprocess
+                import sys
+                from tempfile import TemporaryDirectory
+                with TemporaryDirectory(prefix='ipa-wi-ordinary-') as path:
+                    cache = 'FILE:' + path + '/user'
+                    subprocess.run([
+                        'kinit', '-C', '-c', cache,
+                        {user.upper()!r} + '@' + {self.master.domain.realm!r},
+                    ], input=sys.stdin.read(), text=True, check=True)
+                    subprocess.run(['klist', '-c', cache], check=True)
+            """)
+
+            self.master.run_command(
+                ['python3', '-c', script], stdin_text=password + '\n',
+            )
+
+            result = self._acquire_s4u_ssh(
+                user.upper(), self.master.domain.realm,
+            )
+
+            assert user in result.stdout_text.lower()
+        finally:
+            tasks.kinit_admin(self.master)
+            self.master.run_command(['ipa', 'user-del', user])
+
     def test_ssh_attestation_ipa_user(self):
         """
         S4U2Self SSH attestation with auth_method='password' succeeds.

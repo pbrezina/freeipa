@@ -984,7 +984,7 @@ find_handler(const char *service_type)
  *     both AS-REQ and TGS calls; REFERRAL_OK distinguishes them.
  *     If princ has data components, verify they match the cert-resolved
  *     principal.  Two-pass lookup:
- *       Pass 1: IPA Kerberos principal via ipadb_get_principal().
+ *       Pass 1: stored IPA Kerberos principal, then virtual workload lookup.
  *       Pass 2: if Pass 1 returns KRB5_KDB_NOENTRY, search Default Trust
  *               View (ipaOriginalUid=<username>).  Phase 1 returns
  *               KRB5_KDB_NOENTRY for this case pending Phase 2 design work
@@ -1084,6 +1084,36 @@ s4u_lookup_cert_user(krb5_context kcontext,
      * Forward flags unchanged so ipadb_get_principal() can return a
      * cross-realm referral entry in the AS-REQ context (REFERRAL_OK set). */
     ret = ipadb_get_principal(kcontext, user_princ, flags, &user_entry);
+
+    /*
+     * Only a confirmed directory miss may become virtual. Keep real accounts,
+     * aliases, foreign realms and directory errors on their ordinary path.
+     * The certificate/hint comparison above precedes original-user mapping.
+     */
+    if (ret == KRB5_KDB_NOENTRY &&
+        ipadb_is_workload_identity_principal(kcontext, user_princ)) {
+        struct ipadb_context *ipactx = ipadb_get_context(kcontext);
+
+        if (!ipactx) {
+            krb5_free_principal(kcontext, user_princ);
+            krb5_free_unparsed_name(kcontext, fq_username);
+            return KRB5_KDB_DBNOTINITED;
+        }
+
+        if (ipactx->realm &&
+            user_princ->realm.length == strlen(ipactx->realm) &&
+            memcmp(user_princ->realm.data, ipactx->realm,
+                   user_princ->realm.length) == 0) {
+            ret = ipadb_resolve_workload_identity(kcontext, user_princ,
+                                                  flags, &user_entry);
+            if (ret) {
+                krb5_free_principal(kcontext, user_princ);
+                krb5_free_unparsed_name(kcontext, fq_username);
+                return ret;
+            }
+        }
+    }
+
     krb5_free_principal(kcontext, user_princ);
 
     if (ret == 0 && user_entry) {

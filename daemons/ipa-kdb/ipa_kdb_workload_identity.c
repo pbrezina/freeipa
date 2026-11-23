@@ -63,10 +63,10 @@ wi_parse_uid(const char *data, size_t length, uint32_t *uid)
     return true;
 }
 
-/* Recognize the encoding; issuance separately requires the local realm. */
-bool
-ipadb_is_workload_identity_principal(krb5_context context,
-                                     krb5_const_principal principal)
+/* Parse length-counted components, using the same encoding as issuance. */
+static bool
+wi_principal_uid(krb5_context context, krb5_const_principal principal,
+                 uint32_t *uid_out)
 {
     const size_t prefix_length = sizeof(WI_PREFIX) - 1;
     const krb5_data *name;
@@ -101,7 +101,19 @@ ipadb_is_workload_identity_principal(krb5_context context,
         }
     }
 
+    if (uid_out) {
+        *uid_out = uid;
+    }
+
     return true;
+}
+
+/* Recognize the encoding; resolution separately requires the local realm. */
+bool
+ipadb_is_workload_identity_principal(krb5_context context,
+                                     krb5_const_principal principal)
+{
+    return wi_principal_uid(context, principal, NULL);
 }
 
 static bool
@@ -254,6 +266,161 @@ done:
     ldap_msgfree(result);
 
     return ret;
+}
+
+/*
+ * Return the eligible original user's unmodified KDB entry. Callers must first
+ * exclude a stored principal of the requested name. This is not an AS lookup
+ * and does not prove prior issuance of the workload identity.
+ */
+static krb5_error_code
+wi_get_original_user(krb5_context context, struct ipadb_context *ipactx,
+                     uint32_t uid, unsigned int flags,
+                     krb5_db_entry **entry_out)
+{
+    struct ipadb_e_data *ied = NULL;
+    char *base = NULL, *filter = NULL, *user_name = NULL, *user_dn = NULL;
+    char *attrs[] = { "krbCanonicalName", "krbPrincipalName", NULL };
+    LDAPMessage *result = NULL, *user;
+    krb5_principal user_principal = NULL;
+    krb5_db_entry *entry = NULL;
+    krb5_error_code ret;
+
+    *entry_out = NULL;
+
+    if (asprintf(&base, "cn=users,cn=accounts,%s", ipactx->base) < 0 ||
+        asprintf(&filter, "(&(objectClass=posixAccount)(uidNumber=%" PRIu32 "))",
+                 uid) < 0) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    ret = ipadb_simple_search(ipactx, base, LDAP_SCOPE_ONELEVEL,
+                              filter, attrs, &result);
+    if (ret) {
+        goto done;
+    }
+
+    if (ldap_count_entries(ipactx->lcontext, result) != 1) {
+        ret = KRB5_KDB_NOENTRY;
+        goto done;
+    }
+
+    user = ldap_first_entry(ipactx->lcontext, result);
+    user_dn = ldap_get_dn(ipactx->lcontext, user);
+    if (!user_dn) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    ret = ipadb_ldap_attr_to_str(ipactx->lcontext, user, "krbCanonicalName",
+                                 &user_name);
+    if (ret == ENOENT) {
+        ret = ipadb_ldap_attr_to_str(ipactx->lcontext, user, "krbPrincipalName",
+                                     &user_name);
+    }
+
+    if (ret) {
+        if (ret == ENOENT) {
+            ret = KRB5_KDB_NOENTRY;
+        }
+
+        goto done;
+    }
+
+    ret = krb5_parse_name_flags(context, user_name,
+                                KRB5_PRINCIPAL_PARSE_REQUIRE_REALM,
+                                &user_principal);
+    if (ret) {
+        goto done;
+    }
+
+    if (!wi_local_principal(ipactx, user_principal) ||
+        krb5_princ_size(context, user_principal) != 1 ||
+        ipadb_is_workload_identity_principal(context, user_principal)) {
+        ret = KRB5_KDB_NOENTRY;
+        goto done;
+    }
+
+    ret = ipadb_get_principal(context, user_principal, flags, &entry);
+    if (ret) {
+        goto done;
+    }
+
+    ret = wi_check_user(context, ipactx, entry, &ied);
+    if (ret) {
+        goto done;
+    }
+
+    /* A directory alias must not redirect the lookup to another account. */
+    if (strcmp(ied->entry_dn, user_dn) != 0) {
+        ret = KRB5_KDB_NOENTRY;
+        goto done;
+    }
+
+    *entry_out = entry;
+    entry = NULL;
+
+done:
+    if (entry) {
+        ipadb_free_principal(context, entry);
+    }
+
+    krb5_free_principal(context, user_principal);
+    ldap_memfree(user_dn);
+    ldap_msgfree(result);
+    free(base);
+    free(filter);
+    free(user_name);
+
+    return ret;
+}
+
+/* Certificate-attestation fallback after an ordinary principal lookup miss. */
+krb5_error_code
+ipadb_resolve_workload_identity(krb5_context context,
+                                krb5_const_principal principal,
+                                unsigned int flags,
+                                krb5_db_entry **entry_out)
+{
+    struct ipadb_context *ipactx = ipadb_get_context(context);
+    krb5_db_entry *entry = NULL;
+    krb5_principal wi_princ = NULL;
+    uint32_t uid;
+    krb5_error_code ret;
+
+    *entry_out = NULL;
+
+    if (!ipactx) {
+        return KRB5_KDB_DBNOTINITED;
+    }
+
+    if (!wi_principal_uid(context, principal, &uid) ||
+        !wi_local_principal(ipactx, principal)) {
+        return KRB5_KDB_NOENTRY;
+    }
+
+    /* Discovery may reveal the realm, never the original user's credentials. */
+    if (flags & KRB5_KDB_FLAG_REFERRAL_OK) {
+        return KRB5KDC_ERR_PREAUTH_REQUIRED;
+    }
+
+    ret = wi_get_original_user(context, ipactx, uid, flags, &entry);
+    if (ret) {
+        return ret;
+    }
+
+    ret = krb5_copy_principal(context, principal, &wi_princ);
+    if (ret) {
+        ipadb_free_principal(context, entry);
+        return ret;
+    }
+
+    krb5_free_principal(context, entry->princ);
+    entry->princ = wi_princ;
+    *entry_out = entry;
+
+    return 0;
 }
 
 #endif /* BUILD_IPA_S4U_X509 */

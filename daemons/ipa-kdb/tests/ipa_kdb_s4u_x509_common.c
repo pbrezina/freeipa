@@ -39,6 +39,10 @@ struct ipadb_context g_fake_ctx = {
     .base = "dc=example,dc=com",
 };
 
+const char *g_expected_principal;
+unsigned int g_expected_flags;
+krb5_db_entry *g_last_freed_entry;
+
 int krb5_klog_syslog(int l, const char *format, ...)
 {
     va_list ap;
@@ -67,6 +71,22 @@ krb5_error_code ipadb_get_principal(krb5_context kcontext,
                                     unsigned int flags,
                                     krb5_db_entry **entry)
 {
+    if (ipadb_is_workload_identity_principal(kcontext, search_for)) {
+        *entry = mock_ptr_type(krb5_db_entry *);
+        return *entry ? 0 : mock_type(krb5_error_code);
+    }
+
+    if (g_expected_principal && (flags & KRB5_KDB_FLAG_CLIENT)) {
+        char *name = NULL;
+
+        assert_int_equal(krb5_unparse_name(kcontext, search_for, &name), 0);
+        assert_string_equal(name, g_expected_principal);
+        assert_int_equal(flags, g_expected_flags);
+
+        krb5_free_unparsed_name(kcontext, name);
+        g_expected_principal = NULL;
+    }
+
     krb5_db_entry *e = (krb5_db_entry *)mock();
 
     if (!e) {
@@ -82,6 +102,7 @@ krb5_error_code ipadb_get_principal(krb5_context kcontext,
 void ipadb_free_principal(krb5_context kcontext, krb5_db_entry *entry)
 {
     /* In tests the entries are stack/heap allocated and freed by the test. */
+    g_last_freed_entry = entry;
 }
 
 krb5_error_code ipadb_simple_search(struct ipadb_context *ipactx,
@@ -94,6 +115,12 @@ krb5_error_code ipadb_simple_search(struct ipadb_context *ipactx,
         check_expected_ptr(filter);
         assert_string_equal(attrs[0], "uidNumber");
         assert_null(attrs[1]);
+    } else if (scope == LDAP_SCOPE_ONELEVEL &&
+               strcmp(attrs[0], "krbCanonicalName") == 0) {
+        check_expected_ptr(basedn);
+        check_expected_ptr(filter);
+        assert_string_equal(attrs[1], "krbPrincipalName");
+        assert_null(attrs[2]);
     }
 
     *res = (LDAPMessage *)mock();
@@ -158,6 +185,61 @@ void ldap_value_free_len(struct berval **vals)
 int ldap_msgfree(LDAPMessage *msg)
 {
     return 0;
+}
+
+char *ldap_get_dn(LDAP *ld, LDAPMessage *entry)
+{
+    const char *dn = mock_ptr_type(const char *);
+
+    return dn ? strdup(dn) : NULL;
+}
+
+int ipadb_ldap_attr_to_str(LDAP *lcontext, LDAPMessage *le,
+                           char *attrname, char **result)
+{
+    const char *value;
+
+    check_expected_ptr(attrname);
+    value = mock_ptr_type(const char *);
+    *result = value ? strdup(value) : NULL;
+
+    return value ? 0 : ENOENT;
+}
+
+void mock_wi_owner_search(int count)
+{
+    will_return(ipadb_get_context, &g_fake_ctx);
+    expect_string(ipadb_simple_search, basedn,
+                  "cn=users,cn=accounts,dc=example,dc=com");
+    expect_string(ipadb_simple_search, filter,
+                  "(&(objectClass=posixAccount)(uidNumber=123456))");
+    will_return(ipadb_simple_search, (LDAPMessage *)1);
+    will_return(ipadb_simple_search, 0);
+    will_return(ldap_count_entries, count);
+}
+
+void mock_wi_owner(krb5_db_entry *owner, const char *principal,
+                   unsigned int flags, bool canonical)
+{
+    struct ipadb_e_data *ied = NULL;
+
+    assert_int_equal(ipadb_get_edata(owner, &ied), 0);
+
+    mock_wi_owner_search(1);
+    will_return(ldap_first_entry, (LDAPMessage *)1);
+    will_return(ldap_get_dn, ied->entry_dn);
+    expect_string(ipadb_ldap_attr_to_str, attrname, "krbCanonicalName");
+
+    if (!canonical) {
+        will_return(ipadb_ldap_attr_to_str, NULL);
+        expect_string(ipadb_ldap_attr_to_str, attrname, "krbPrincipalName");
+    }
+
+    will_return(ipadb_ldap_attr_to_str, principal);
+
+    g_expected_principal = principal;
+    g_expected_flags = flags;
+    will_return(ipadb_get_principal, owner);
 }
 
 /*
