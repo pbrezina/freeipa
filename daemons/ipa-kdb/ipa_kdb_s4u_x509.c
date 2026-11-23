@@ -866,6 +866,16 @@ static krb5_error_code oidc_s4u_verify_context(krb5_context,
                                                 unsigned int,
                                                 const void *,
                                                 krb5_db_entry **);
+
+static krb5_error_code workload_identity_s4u_verify_context(
+    krb5_context,
+    const struct ipa_s4u_cert_handler *,
+    X509 *,
+    krb5_const_principal,
+    unsigned int,
+    const void *,
+    krb5_db_entry **);
+
 static krb5_error_code svc_s4u_verify_context(krb5_context,
                                                const struct ipa_s4u_cert_handler *,
                                                X509 *,
@@ -922,6 +932,15 @@ static const struct ipa_s4u_cert_handler s4u_handlers[] = {
         .parse_context    = parse_oidc_context,
         .free_context     = (s4u_free_context_fn)OIDC_AUTHN_CONTEXT_free,
         .verify_context   = oidc_s4u_verify_context,
+    },
+    {
+        .service_type     = "workload_identity",
+        .key_store        = S4U_KEY_STORE_ATTESTATION,
+        .hkdf_salt        = "workload_identity-attestation-v1",
+        .binding_label    = "workload_identity-attestation-binding-v1",
+        .ldap_pubkey_attr = "ipaKrbServiceAttestationKey",
+        .parse_pubkey     = parse_der_spki_pubkey,
+        .verify_context   = workload_identity_s4u_verify_context,
     },
 };
 
@@ -1546,6 +1565,26 @@ oidc_s4u_verify_context(krb5_context kcontext,
 
     *entry_out = user_entry;
     return 0;
+}
+
+/* Resolve the original user without asserting authentication details. */
+static krb5_error_code
+workload_identity_s4u_verify_context(
+    krb5_context kcontext,
+    const struct ipa_s4u_cert_handler *h,
+    X509 *cert,
+    krb5_const_principal hint_princ,
+    unsigned int flags,
+    const void *svc_context,
+    krb5_db_entry **entry_out)
+{
+    struct ipadb_e_data *ied = NULL;
+
+    (void)h;
+    (void)svc_context;
+
+    return s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
+                                entry_out, &ied);
 }
 
 /* ------------------------------------------------------------------ *

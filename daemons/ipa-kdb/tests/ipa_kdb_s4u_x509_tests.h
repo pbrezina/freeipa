@@ -63,7 +63,28 @@ ASN1_OCTET_STRING *sign_binding(EVP_PKEY *privkey, X509_PUBKEY *spki,
 int add_raw_extension(X509 *cert, const char *oid_str, int critical,
                       const unsigned char *der, int der_len);
 
-/* Register the SSH cases by returning their static descriptors and count. */
+/* Return an owned certificate, or NULL.  subject_key is borrowed; NULL
+ * requests an ephemeral Ed25519 or P-256 key according to fips_mode. */
+X509 *s4u_x509_cert_new(const char *issuer, const char *user,
+                        EVP_PKEY *subject_key, int fips_mode);
+
+/* Borrow all inputs and append the issuer binding extension.  Return 0
+ * on success, -1 on failure. */
+int s4u_x509_cert_add_issuer_binding(X509 *cert,
+                                     EVP_PKEY *derived_key,
+                                     EVP_PKEY *service_key,
+                                     const char *service_type,
+                                     const char *principal,
+                                     krb5_enctype enctype, uint32_t kvno,
+                                     const char *binding_label, int fips_mode);
+
+/* Borrow cert/key; return a malloc'd DER buffer, or NULL with length zero. */
+unsigned char *s4u_x509_cert_sign_and_encode(X509 *cert, EVP_PKEY *key,
+                                             int fips_mode, int *der_len_out);
+
+/* Register service cases by returning their static descriptors and count. */
 const struct CMUnitTest *s4u_x509_ssh_tests(size_t *count);
+
+const struct CMUnitTest *s4u_x509_wi_tests(size_t *count);
 
 #endif /* IPA_KDB_S4U_X509_TESTS_H */

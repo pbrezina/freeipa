@@ -654,9 +654,10 @@ int main(void)
     };
     const size_t generic_count =
         sizeof(generic_tests) / sizeof(generic_tests[0]);
-    size_t ssh_count;
+    size_t ssh_count, wi_count;
     const struct CMUnitTest *ssh_tests = s4u_x509_ssh_tests(&ssh_count);
-    size_t count = generic_count + ssh_count;
+    const struct CMUnitTest *wi_tests = s4u_x509_wi_tests(&wi_count);
+    size_t count = generic_count + ssh_count + wi_count;
     struct CMUnitTest *tests = calloc(count, sizeof(*tests));
     int ret;
 
@@ -667,6 +668,8 @@ int main(void)
 
     memcpy(tests, generic_tests, sizeof(generic_tests));
     memcpy(tests + generic_count, ssh_tests, ssh_count * sizeof(*tests));
+    memcpy(tests + generic_count + ssh_count, wi_tests,
+           wi_count * sizeof(*tests));
 
     ret = _cmocka_run_group_tests("tests", tests, count, NULL, NULL);
 
