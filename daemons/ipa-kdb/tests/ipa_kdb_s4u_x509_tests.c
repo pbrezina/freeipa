@@ -1118,9 +1118,9 @@ done:
 }
 
 /*
- * Build a DER-encoded attestation certificate that mirrors what
- * ssh_gssapi_s4u_x509_build_cert() produces, without OpenSSH library
- * dependencies (no sshbuf, no sshkey).
+ * Build a DER-encoded service attestation certificate without OpenSSH
+ * library dependencies (no sshbuf, no sshkey).  A non-NULL auth_method
+ * adds an SSH authentication context.
  *
  * host_ed25519_seed: 32-byte private-key seed for the SSH host key.
  *
@@ -1130,6 +1130,7 @@ done:
 static unsigned char *
 build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
                              krb5_enctype enctype, uint32_t kvno,
+                             const char *service_type, const char *service,
                              const char *hostname, const char *realm,
                              const char *user,
                              const char *auth_method,
@@ -1155,14 +1156,21 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     int                 ai_len       = 0;
     unsigned char      *cert_der     = NULL;
     char               *principal    = NULL;
+    char                hkdf_salt[128];
+    char                binding_label[128];
 
     *cert_der_len_out = 0;
 
-    if (asprintf(&principal, "host/%s@%s", hostname, realm) < 0)
+    if (asprintf(&principal, "%s/%s@%s", service, hostname, realm) < 0)
         goto done;
 
+    snprintf(hkdf_salt, sizeof(hkdf_salt),
+             "%s-attestation-v1", service_type);
+    snprintf(binding_label, sizeof(binding_label),
+             "%s-attestation-binding-v1", service_type);
+
     /* Derive the attestation signing key — same derivation as the KDC */
-    if (derive_attestation_key(ikm, ikm_len, "ssh-attestation-v1",
+    if (derive_attestation_key(ikm, ikm_len, hkdf_salt,
                                hostname, realm, kvno, fips_mode,
                                &derived_key) != 0)
         goto done;
@@ -1177,7 +1185,8 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     ib = KERBEROS_SERVICE_ISSUER_BINDING_new();
     if (!ib ||
         !ASN1_INTEGER_set(ib->version, 0) ||
-        !ASN1_STRING_set(ib->service_type, "ssh", 3) ||
+        !ASN1_STRING_set(ib->service_type, service_type,
+                         (int)strlen(service_type)) ||
         !ASN1_STRING_set(ib->principal, principal, (int)strlen(principal)) ||
         !ASN1_INTEGER_set(ib->enctype, (long)enctype) ||
         !ASN1_INTEGER_set(ib->kvno, (long)kvno))
@@ -1198,7 +1207,7 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
      * This produces the same digest as verify_binding_signature() on the KDC.
      */
     binding = sign_binding(derived_key, ib->service_key,
-                           "ssh-attestation-binding-v1", principal, kvno);
+                           binding_label, principal, kvno);
     if (!binding)
         goto done;
     ASN1_OCTET_STRING_free(ib->binding);
@@ -1211,37 +1220,39 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     if (!ib_der || ib_len <= 0)
         goto done;
 
-    /* ---- Build id-ce-sshAuthnContext ---- */
-    ai = SSH_AUTHN_CONTEXT_new();
-    if (!ai ||
-        !ASN1_INTEGER_set(ai->version, 0) ||
-        !ASN1_STRING_set(ai->auth_method, auth_method,
-                         (int)strlen(auth_method)) ||
-        !ASN1_STRING_set(ai->session_id, session_id, (int)session_id_len))
-        goto done;
+    if (auth_method) {
+        /* ---- Build id-ce-sshAuthnContext ---- */
+        ai = SSH_AUTHN_CONTEXT_new();
+        if (!ai ||
+            !ASN1_INTEGER_set(ai->version, 0) ||
+            !ASN1_STRING_set(ai->auth_method, auth_method,
+                             (int)strlen(auth_method)) ||
+            !ASN1_STRING_set(ai->session_id, session_id, (int)session_id_len))
+            goto done;
 
-    if (key_fingerprint) {
-        if (!ai->key_fingerprint)
-            ai->key_fingerprint = ASN1_UTF8STRING_new();
-        if (!ai->key_fingerprint ||
-            !ASN1_STRING_set(ai->key_fingerprint, key_fingerprint,
-                             (int)strlen(key_fingerprint)))
+        if (key_fingerprint) {
+            if (!ai->key_fingerprint)
+                ai->key_fingerprint = ASN1_UTF8STRING_new();
+            if (!ai->key_fingerprint ||
+                !ASN1_STRING_set(ai->key_fingerprint, key_fingerprint,
+                                 (int)strlen(key_fingerprint)))
+                goto done;
+        }
+        if (client_address) {
+            if (!ai->client_address)
+                ai->client_address = ASN1_UTF8STRING_new();
+            if (!ai->client_address ||
+                !ASN1_STRING_set(ai->client_address, client_address,
+                                 (int)strlen(client_address)))
+                goto done;
+        }
+
+        ai_len = i2d_SSH_AUTHN_CONTEXT(ai, &ai_der);
+        SSH_AUTHN_CONTEXT_free(ai);
+        ai = NULL;
+        if (!ai_der || ai_len <= 0)
             goto done;
     }
-    if (client_address) {
-        if (!ai->client_address)
-            ai->client_address = ASN1_UTF8STRING_new();
-        if (!ai->client_address ||
-            !ASN1_STRING_set(ai->client_address, client_address,
-                             (int)strlen(client_address)))
-            goto done;
-    }
-
-    ai_len = i2d_SSH_AUTHN_CONTEXT(ai, &ai_der);
-    SSH_AUTHN_CONTEXT_free(ai);
-    ai = NULL;
-    if (!ai_der || ai_len <= 0)
-        goto done;
 
     /* ---- Assemble X.509 certificate ---- */
     cert = X509_new();
@@ -1277,8 +1288,8 @@ build_test_attestation_cert(const unsigned char *ikm, size_t ikm_len,
     if (add_raw_extension(cert, OID_KERBEROS_SERVICE_ISSUER_BINDING, 0,
                           ib_der, ib_len) != 0)
         goto done;
-    if (add_raw_extension(cert, OID_SSH_AUTHN_CONTEXT, 0,
-                          ai_der, ai_len) != 0)
+    if (ai_der && add_raw_extension(cert, OID_SSH_AUTHN_CONTEXT, 0,
+                                    ai_der, ai_len) != 0)
         goto done;
 
     /* Sign with the derived key; Ed25519 uses implicit digest (NULL),
@@ -1456,8 +1467,11 @@ static void test_get_s4u_x509_principal_missing_extension(void **state)
     assert_null(entry);
 }
 
-static void run_full_pipeline_test(int fips_mode)
+static void run_full_pipeline_test(const char *service_type,
+                                   const char *service, int fips_mode)
 {
+    bool is_ssh = strcmp(service_type, "ssh") == 0;
+
     /*
      * Fixed test vectors — all deterministic so the test is reproducible.
      */
@@ -1499,6 +1513,7 @@ static void run_full_pipeline_test(int fips_mode)
     EVP_PKEY *user_privkey = NULL;
     char *pubkey_line = NULL;
     char *user_pubkey_line = NULL;
+    unsigned char *service_spki_der = NULL;
     krb5_data user_ssh_key_data = { 0 };
     krb5_db_entry *entry_out = NULL;
 
@@ -1524,9 +1539,10 @@ static void run_full_pipeline_test(int fips_mode)
     cert_der = build_test_attestation_cert(
         ikm, sizeof(ikm),
         enctype, kvno,
+        service_type, service,
         hostname, realm,
         user,
-        "publickey",
+        is_ssh ? "publickey" : NULL,
         session_id, sizeof(session_id),
         "SHA256:AAABBBCCC=",
         "192.168.1.100:22",
@@ -1573,8 +1589,18 @@ static void run_full_pipeline_test(int fips_mode)
         .data   = pubkey_line,
         .length = (unsigned int)strlen(pubkey_line),
     };
-    host_s4u.ssh_pubkeys   = &host_ssh_key_data;
-    host_s4u.n_ssh_pubkeys = 1;
+    krb5_data service_key_data = { .magic = KV5M_DATA };
+    if (is_ssh) {
+        host_s4u.ssh_pubkeys   = &host_ssh_key_data;
+        host_s4u.n_ssh_pubkeys = 1;
+    } else {
+        int spki_len = i2d_PUBKEY(host_privkey, &service_spki_der);
+        assert_true(spki_len > 0);
+        service_key_data.data = (char *)service_spki_der;
+        service_key_data.length = (unsigned int)spki_len;
+        host_s4u.keys = &service_key_data;
+        host_s4u.n_keys = 1;
+    }
 
     /* ipadb_e_data for the host principal */
     struct ipadb_e_data host_ied;
@@ -1631,6 +1657,7 @@ static void run_full_pipeline_test(int fips_mode)
                              (unsigned int)strlen(realm), realm,
                              user, (char *)NULL),
         0);
+    fake_user_entry.princ = hint_princ;
 
     /* ---- Call the function under test ---- */
 
@@ -1644,23 +1671,32 @@ static void run_full_pipeline_test(int fips_mode)
     /* ---- Verify results ---- */
 
     assert_int_equal(ret, 0);
-    assert_non_null(entry_out);
+    assert_ptr_equal(entry_out, &fake_user_entry);
+    assert_ptr_equal(entry_out->princ, hint_princ);
 
     struct ipadb_e_data *ied = (struct ipadb_e_data *)entry_out->e_data;
     assert_non_null(ied);
     assert_int_equal(ied->magic, IPA_E_DATA_MAGIC);
     assert_non_null(ied->s4u);
-    assert_true(ied->s4u->attested);
-    assert_non_null(ied->s4u->service_type);
-    assert_string_equal(ied->s4u->service_type, "ssh");
-    assert_non_null(ied->s4u->auth_methods);
-    assert_non_null(ied->s4u->auth_methods[0]);
-    assert_string_equal(ied->s4u->auth_methods[0], "publickey");
-    assert_null(ied->s4u->auth_methods[1]);
-    assert_non_null(ied->s4u->ssh_key_fingerprint);
-    assert_string_equal(ied->s4u->ssh_key_fingerprint, "SHA256:AAABBBCCC=");
-    assert_non_null(ied->s4u->ssh_client_address);
-    assert_string_equal(ied->s4u->ssh_client_address, "192.168.1.100:22");
+    if (is_ssh) {
+        assert_true(ied->s4u->attested);
+        assert_non_null(ied->s4u->service_type);
+        assert_string_equal(ied->s4u->service_type, "ssh");
+        assert_non_null(ied->s4u->auth_methods);
+        assert_non_null(ied->s4u->auth_methods[0]);
+        assert_string_equal(ied->s4u->auth_methods[0], "publickey");
+        assert_null(ied->s4u->auth_methods[1]);
+        assert_non_null(ied->s4u->ssh_key_fingerprint);
+        assert_string_equal(ied->s4u->ssh_key_fingerprint, "SHA256:AAABBBCCC=");
+        assert_non_null(ied->s4u->ssh_client_address);
+        assert_string_equal(ied->s4u->ssh_client_address, "192.168.1.100:22");
+    } else {
+        assert_false(ied->s4u->attested);
+        assert_null(ied->s4u->service_type);
+        assert_null(ied->s4u->auth_methods);
+        assert_null(ied->s4u->ssh_key_fingerprint);
+        assert_null(ied->s4u->ssh_client_address);
+    }
 
     /* ---- Cleanup ---- */
 
@@ -1673,6 +1709,7 @@ static void run_full_pipeline_test(int fips_mode)
     /* ied->s4u is stack-allocated (user_s4u) in this test; do not free */
     free(pubkey_line);
     free(user_pubkey_line);  /* user_ssh_key_data.data; zeroed by freeing here */
+    OPENSSL_free(service_spki_der);
     free(cert_der);
     EVP_PKEY_free(host_privkey);
     EVP_PKEY_free(user_privkey);
@@ -1683,26 +1720,43 @@ static void run_full_pipeline_test(int fips_mode)
 static void test_get_s4u_x509_principal_full_pipeline(void **state)
 {
     (void)state;
-    run_full_pipeline_test(0);
+    run_full_pipeline_test("ssh", "host", 0);
 }
 
 static void test_get_s4u_x509_principal_full_pipeline_fips(void **state)
 {
     (void)state;
-    run_full_pipeline_test(1);
+    run_full_pipeline_test("ssh", "host", 1);
+}
+
+static void test_workload_identity_mcp(void **state)
+{
+    (void)state;
+    run_full_pipeline_test("workload_identity", "mcp", 0);
+}
+
+static void test_workload_identity_httpd(void **state)
+{
+    (void)state;
+    run_full_pipeline_test("workload_identity", "httpd", 0);
+}
+
+static void test_workload_identity_fips(void **state)
+{
+    (void)state;
+    run_full_pipeline_test("workload_identity", "mcp", 1);
 }
 
 /* ------------------------------------------------------------------ *
- * Test: ssh_s4u_verify_context() mismatch path                        *
+ * Test: handler user/hint mismatch                                   *
  *                                                                     *
  * Verifies that supplying a cert whose Subject name differs from the  *
  * S4U2Self hint principal is rejected with                            *
  * KRB5KDC_ERR_CLIENT_NAME_MISMATCH — the core anti-substitution gate. *
  * ------------------------------------------------------------------ */
-static void test_ssh_s4u_verify_context_mismatch(void **state)
+static void run_s4u_verify_context_mismatch(
+    const struct ipa_s4u_cert_handler *handler)
 {
-    (void)state;
-
     krb5_context kctx = NULL;
     assert_int_equal(krb5_init_context(&kctx), 0);
 
@@ -1716,12 +1770,54 @@ static void test_ssh_s4u_verify_context_mismatch(void **state)
     assert_int_equal(krb5_parse_name(kctx, "bob@EXAMPLE.COM", &hint), 0);
 
     krb5_db_entry *entry_out = NULL;
-    krb5_error_code ret = ssh_s4u_verify_context(kctx, &s4u_handlers[0],
-                                                   cert, hint,
-                                                   KRB5_KDB_FLAG_CLIENT,
-                                                   NULL, &entry_out);
+    krb5_error_code ret = handler->verify_context(kctx, handler, cert, hint,
+                                                 KRB5_KDB_FLAG_CLIENT,
+                                                 NULL, &entry_out);
 
     assert_int_equal(ret, KRB5KDC_ERR_CLIENT_NAME_MISMATCH);
+    assert_null(entry_out);
+
+    X509_free(cert);
+    krb5_free_principal(kctx, hint);
+    krb5_free_context(kctx);
+}
+
+static void test_ssh_s4u_verify_context_mismatch(void **state)
+{
+    (void)state;
+    run_s4u_verify_context_mismatch(find_handler("ssh"));
+}
+
+static void test_workload_identity_mismatch(void **state)
+{
+    (void)state;
+    run_s4u_verify_context_mismatch(find_handler("workload_identity"));
+}
+
+static void test_workload_identity_user_not_found(void **state)
+{
+    (void)state;
+
+    krb5_context kctx = NULL;
+    krb5_principal hint = NULL;
+    krb5_db_entry *entry_out = NULL;
+    const struct ipa_s4u_cert_handler *handler =
+        find_handler("workload_identity");
+    X509 *cert = X509_new();
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
+    assert_int_equal(krb5_init_context(&kctx), 0);
+    assert_int_equal(krb5_parse_name(kctx, "alice@EXAMPLE.COM", &hint), 0);
+
+    will_return(ipadb_get_principal, NULL);
+    /* No Default Trust View fallback in this test. */
+    will_return(ipadb_get_context, NULL);
+
+    assert_int_equal(handler->verify_context(kctx, handler, cert, hint,
+                                             KRB5_KDB_FLAG_CLIENT,
+                                             NULL, &entry_out),
+                     KRB5_KDB_NOENTRY);
     assert_null(entry_out);
 
     X509_free(cert);
@@ -1771,6 +1867,12 @@ int main(void)
         cmocka_unit_test(test_get_s4u_x509_principal_missing_extension),
         cmocka_unit_test(test_get_s4u_x509_principal_full_pipeline),
         cmocka_unit_test(test_get_s4u_x509_principal_full_pipeline_fips),
+        /* workload identity skeleton */
+        cmocka_unit_test(test_workload_identity_mcp),
+        cmocka_unit_test(test_workload_identity_httpd),
+        cmocka_unit_test(test_workload_identity_fips),
+        cmocka_unit_test(test_workload_identity_mismatch),
+        cmocka_unit_test(test_workload_identity_user_not_found),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
