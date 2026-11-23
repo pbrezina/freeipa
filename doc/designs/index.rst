@@ -40,3 +40,4 @@ FreeIPA design documentation
    namespace.md
    pw-expiration.md
    krb-s4u-x509-assertion.md
+   krb-s4u-workload-identity-principals.md
