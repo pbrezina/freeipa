@@ -263,6 +263,30 @@ subsequent Kerberos tickets.
 
 ## Implementation
 
+### Incremental implementation status
+
+The `workload_identity` S4U2Self handler verifies the service attestation,
+resolves an eligible local IPA user, and returns that user's KDB entry with
+its principal replaced by `BOT-<uidNumber>-<random>@REALM`. The random suffix
+is eight cryptographically random bytes encoded as 16 lowercase hexadecimal
+characters. The username fits within 32 characters, including for a full
+32-bit POSIX UID.
+
+Only the principal is replaced; the backing account and its authorization
+identity remain unchanged. Certificate-based AS realm discovery does not create
+a workload identity. Ordinary attestation handlers do not create workload
+identities. Workload issuance requires a certificate-only S4U2Self request: MIT
+adopts the returned workload identity name only when the requested user name is
+empty. Named workload requests are rejected rather than silently issuing
+ordinary user credentials.
+
+OAuth2 validation and workload metadata are not implemented. This intermediate
+implementation trusts the existing service attestation and is not the
+production token exchange described above. workload identity lifetime and
+collision handling remain TODO.
+
+### Production implementation
+
 The feature extends the existing X.509 S4U attestation mechanism with an MCP
 authentication context carrying the OBO token and request metadata. The KDC
 validates this evidence before creating a workload identity.

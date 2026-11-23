@@ -60,7 +60,7 @@ ipadb_la_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipadb_la_SOURCES += ipa_kdb_s4u_x509.c
+ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c
 endif
 
 ipadb_la_LDFLAGS = 		\
@@ -121,7 +121,7 @@ ipa_kdb_tests_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c
+ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c
 endif
 
 ipa_kdb_tests_CFLAGS = $(CMOCKA_CFLAGS)
@@ -146,6 +146,7 @@ ipa_kdb_tests_LDADD =          \
 # functions, so it does NOT list ipa_kdb_s4u_x509.c here as a source.
 ipa_kdb_s4u_x509_tests_SOURCES = \
 	tests/ipa_kdb_s4u_x509_tests.c \
+	ipa_kdb_workload_identity.c \
 	$(NULL)
 ipa_kdb_s4u_x509_tests_CPPFLAGS = $(AM_CPPFLAGS)
 ipa_kdb_s4u_x509_tests_CFLAGS = $(CMOCKA_CFLAGS)

@@ -48,7 +48,11 @@
 /* Fake context used across tests */
 static struct ipadb_context g_fake_ctx = {
     .magic = IPA_CONTEXT_MAGIC,
+    .realm = "EXAMPLE.COM",
+    .base = "dc=example,dc=com",
 };
+
+static bool g_check_wi_search;
 
 int krb5_klog_syslog(int l, const char *format, ...)
 {
@@ -95,6 +99,14 @@ krb5_error_code ipadb_simple_search(struct ipadb_context *ipactx,
                                     char *filter, char **attrs,
                                     LDAPMessage **res)
 {
+    if (g_check_wi_search) {
+        check_expected_ptr(basedn);
+        assert_int_equal(scope, LDAP_SCOPE_BASE);
+        check_expected_ptr(filter);
+        assert_string_equal(attrs[0], "uidNumber");
+        assert_null(attrs[1]);
+        g_check_wi_search = false;
+    }
     *res = (LDAPMessage *)mock();
     return (krb5_error_code)(uintptr_t)mock();
 }
@@ -129,6 +141,11 @@ krb5_dbe_decrypt_key_data(krb5_context context,
 LDAPMessage *ldap_first_entry(LDAP *ld, LDAPMessage *chain)
 {
     return (LDAPMessage *)mock();
+}
+
+int ldap_count_entries(LDAP *ld, LDAPMessage *chain)
+{
+    return (int)mock();
 }
 
 struct berval **ldap_get_values_len(LDAP *ld, LDAPMessage *entry,
@@ -1471,6 +1488,7 @@ static void run_full_pipeline_test(const char *service_type,
                                    const char *service, int fips_mode)
 {
     bool is_ssh = strcmp(service_type, "ssh") == 0;
+    bool is_workload = strcmp(service_type, "workload_identity") == 0;
 
     /*
      * Fixed test vectors — all deterministic so the test is reproducible.
@@ -1507,6 +1525,7 @@ static void run_full_pipeline_test(const char *service_type,
 
     krb5_context kctx = NULL;
     krb5_principal hint_princ = NULL;
+    krb5_principal realm_hint = NULL;
     unsigned char *cert_der = NULL;
     int cert_der_len = 0;
     EVP_PKEY *host_privkey = NULL;
@@ -1631,6 +1650,8 @@ static void run_full_pipeline_test(const char *service_type,
     memset(&user_ied, 0, sizeof(user_ied));
     user_ied.magic = IPA_E_DATA_MAGIC;
     user_ied.s4u   = &user_s4u;
+    user_ied.ipa_user = true;
+    user_ied.entry_dn = "uid=testuser,cn=users,cn=accounts,dc=example,dc=com";
 
     /* fake user KDB entry */
     krb5_db_entry fake_user_entry;
@@ -1646,6 +1667,20 @@ static void run_full_pipeline_test(const char *service_type,
     will_return(krb5_dbe_decrypt_key_data, &test_keyblock);
     /* user principal lookup */
     will_return(ipadb_get_principal, &fake_user_entry);
+    struct berval uid_value = { .bv_len = 6, .bv_val = "123456" };
+    struct berval *uid_values[] = { &uid_value, NULL };
+    if (is_workload) {
+        will_return(ipadb_get_context, &g_fake_ctx);
+        g_check_wi_search = true;
+        expect_string(ipadb_simple_search, basedn, user_ied.entry_dn);
+        expect_string(ipadb_simple_search, filter,
+                      "(objectClass=posixAccount)");
+        will_return(ipadb_simple_search, (LDAPMessage *)1);
+        will_return(ipadb_simple_search, 0);
+        will_return(ldap_count_entries, 1);
+        will_return(ldap_first_entry, (LDAPMessage *)1);
+        will_return(ldap_get_values_len, uid_values);
+    }
 
     /* ---- Initialize a real krb5 context for principal operations ---- */
 
@@ -1657,14 +1692,21 @@ static void run_full_pipeline_test(const char *service_type,
                              (unsigned int)strlen(realm), realm,
                              user, (char *)NULL),
         0);
-    fake_user_entry.princ = hint_princ;
+    assert_int_equal(krb5_copy_principal(kctx, hint_princ,
+                                         &fake_user_entry.princ), 0);
+    if (is_workload) {
+        assert_int_equal(krb5_build_principal(
+                             kctx, &realm_hint, (unsigned int)strlen(realm),
+                             realm, (char *)NULL), 0);
+    }
 
     /* ---- Call the function under test ---- */
 
     krb5_data cert_data = { 0, (unsigned int)cert_der_len, (char *)cert_der };
 
     krb5_error_code ret =
-        ipadb_get_s4u_x509_principal_impl(kctx, &cert_data, hint_princ,
+        ipadb_get_s4u_x509_principal_impl(kctx, &cert_data,
+                                          is_workload ? realm_hint : hint_princ,
                                           KRB5_KDB_FLAG_CLIENT,
                                           &entry_out, fips_mode);
 
@@ -1672,7 +1714,16 @@ static void run_full_pipeline_test(const char *service_type,
 
     assert_int_equal(ret, 0);
     assert_ptr_equal(entry_out, &fake_user_entry);
-    assert_ptr_equal(entry_out->princ, hint_princ);
+    if (is_workload) {
+        const krb5_data *name = krb5_princ_component(kctx, entry_out->princ, 0);
+        assert_true(ipadb_is_workload_identity_principal(kctx,
+                                                         entry_out->princ));
+        assert_int_equal(name->length, strlen("BOT-123456-") + 16);
+        assert_memory_equal(name->data, "BOT-123456-", strlen("BOT-123456-"));
+        assert_true(krb5_realm_compare(kctx, entry_out->princ, hint_princ));
+    } else {
+        assert_true(krb5_principal_compare(kctx, entry_out->princ, hint_princ));
+    }
 
     struct ipadb_e_data *ied = (struct ipadb_e_data *)entry_out->e_data;
     assert_non_null(ied);
@@ -1713,7 +1764,9 @@ static void run_full_pipeline_test(const char *service_type,
     free(cert_der);
     EVP_PKEY_free(host_privkey);
     EVP_PKEY_free(user_privkey);
+    krb5_free_principal(kctx, fake_user_entry.princ);
     krb5_free_principal(kctx, hint_princ);
+    krb5_free_principal(kctx, realm_hint);
     krb5_free_context(kctx);
 }
 
@@ -1745,6 +1798,215 @@ static void test_workload_identity_fips(void **state)
 {
     (void)state;
     run_full_pipeline_test("workload_identity", "mcp", 1);
+}
+
+static void test_workload_identity_HTTP(void **state)
+{
+    (void)state;
+    run_full_pipeline_test("workload_identity", "HTTP", 0);
+}
+
+static void mock_wi_uid(struct ipadb_e_data *ied, struct berval **values)
+{
+    will_return(ipadb_get_context, &g_fake_ctx);
+    g_check_wi_search = true;
+    expect_string(ipadb_simple_search, basedn, ied->entry_dn);
+    expect_string(ipadb_simple_search, filter, "(objectClass=posixAccount)");
+    will_return(ipadb_simple_search, (LDAPMessage *)1);
+    will_return(ipadb_simple_search, 0);
+    will_return(ldap_count_entries, 1);
+    will_return(ldap_first_entry, (LDAPMessage *)1);
+    will_return(ldap_get_values_len, values);
+}
+
+static void test_make_wi_principal(void **state)
+{
+    (void)state;
+    krb5_context context = NULL;
+    struct ipadb_e_data ied = {
+        .magic = IPA_E_DATA_MAGIC,
+        .ipa_user = true,
+        .entry_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com",
+    };
+    krb5_key_data key = { 0 };
+    krb5_db_entry entry = {
+        .e_data = (krb5_octet *)&ied,
+        .max_life = 600,
+        .n_key_data = 1,
+        .key_data = &key,
+    };
+    struct berval uid = { .bv_len = 10, .bv_val = "4294967294" };
+    struct berval *values[] = { &uid, NULL };
+    krb5_principal first = NULL;
+
+    assert_int_equal(krb5_init_context(&context), 0);
+    for (int i = 0; i < 2; i++) {
+        assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                         &entry.princ), 0);
+        mock_wi_uid(&ied, values);
+        assert_int_equal(ipadb_make_workload_identity_principal(context,
+                                                                &entry), 0);
+        assert_true(ipadb_is_workload_identity_principal(context, entry.princ));
+        const krb5_data *name = krb5_princ_component(context, entry.princ, 0);
+        assert_int_equal(name->length, 31);
+        assert_memory_equal(name->data, "BOT-4294967294-", 15);
+        for (size_t j = 15; j < name->length; j++)
+            assert_true((name->data[j] >= '0' && name->data[j] <= '9') ||
+                        (name->data[j] >= 'a' && name->data[j] <= 'f'));
+        assert_ptr_equal(entry.e_data, &ied);
+        assert_ptr_equal(entry.key_data, &key);
+        assert_int_equal(entry.n_key_data, 1);
+        assert_int_equal(entry.max_life, 600);
+        if (i == 0) {
+            first = entry.princ;
+        } else {
+            assert_false(krb5_principal_compare(context, first, entry.princ));
+            krb5_free_principal(context, entry.princ);
+        }
+    }
+    krb5_free_principal(context, first);
+    krb5_free_context(context);
+}
+
+static void test_make_wi_invalid_uid(void **state)
+{
+    (void)state;
+    const char *invalid[] = {
+        "", "0", "01", "-1", "+1", " 1", "1 ", "12x", "4294967295",
+        "4294967296", "12345678901",
+    };
+    krb5_context context = NULL;
+    struct ipadb_e_data ied = {
+        .magic = IPA_E_DATA_MAGIC,
+        .ipa_user = true,
+        .entry_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com",
+    };
+    krb5_db_entry entry = { .e_data = (krb5_octet *)&ied };
+    assert_int_equal(krb5_init_context(&context), 0);
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                     &entry.princ), 0);
+    krb5_principal original = entry.princ;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        struct berval uid = {
+            .bv_len = strlen(invalid[i]), .bv_val = (char *)invalid[i],
+        };
+        struct berval *values[] = { &uid, NULL };
+        mock_wi_uid(&ied, values);
+        assert_int_equal(ipadb_make_workload_identity_principal(
+                             context, &entry),
+                         KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN);
+        assert_ptr_equal(entry.princ, original);
+    }
+    /* Missing, multiple, and embedded-NUL UID values also fail closed. */
+    struct berval uid = { .bv_len = 3, .bv_val = "1\0002" };
+    struct berval *nul_values[] = { &uid, NULL };
+    struct berval *multiple[] = { &uid, &uid, NULL };
+    struct berval *empty[] = { NULL };
+    struct berval **invalid_values[] = { NULL, empty, multiple, nul_values };
+    for (size_t i = 0; i < 4; i++) {
+        mock_wi_uid(&ied, invalid_values[i]);
+        assert_int_equal(ipadb_make_workload_identity_principal(
+                             context, &entry),
+                         KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN);
+        assert_ptr_equal(entry.princ, original);
+    }
+    krb5_free_principal(context, entry.princ);
+    krb5_free_context(context);
+}
+
+static void test_make_wi_ineligible_user(void **state)
+{
+    (void)state;
+    krb5_context context = NULL;
+    struct ipadb_e_data ied = {
+        .magic = IPA_E_DATA_MAGIC,
+        .ipa_user = true,
+        .entry_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com",
+    };
+    krb5_db_entry entry = { .e_data = (krb5_octet *)&ied };
+    const char *invalid[] = {
+        "alice@FOREIGN.COM", "HTTP/host@EXAMPLE.COM",
+        "BOT-123456-0123456789abcdef@EXAMPLE.COM",
+    };
+    assert_int_equal(krb5_init_context(&context), 0);
+    for (size_t i = 0; i < 3; i++) {
+        assert_int_equal(krb5_parse_name(context, invalid[i], &entry.princ), 0);
+        will_return(ipadb_get_context, &g_fake_ctx);
+        assert_int_equal(ipadb_make_workload_identity_principal(
+                             context, &entry),
+                         KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN);
+        krb5_free_principal(context, entry.princ);
+    }
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                     &entry.princ), 0);
+    ied.ipa_user = false;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    assert_int_equal(ipadb_make_workload_identity_principal(context, &entry),
+                     KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN);
+    ied.ipa_user = true;
+    entry.attributes = KRB5_KDB_DISALLOW_ALL_TIX;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    assert_int_equal(ipadb_make_workload_identity_principal(context, &entry),
+                     KRB5KDC_ERR_CLIENT_REVOKED);
+    entry.attributes = 0;
+    entry.expiration = 1;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    assert_int_equal(ipadb_make_workload_identity_principal(context, &entry),
+                     KRB5KDC_ERR_NAME_EXP);
+    krb5_free_principal(context, entry.princ);
+    krb5_free_context(context);
+}
+
+static void test_make_wi_lookup_failure(void **state)
+{
+    (void)state;
+    krb5_context context = NULL;
+    struct ipadb_e_data ied = {
+        .magic = IPA_E_DATA_MAGIC, .ipa_user = true, .entry_dn = "uid=alice",
+    };
+    krb5_db_entry entry = { .e_data = (krb5_octet *)&ied };
+    assert_int_equal(krb5_init_context(&context), 0);
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                     &entry.princ), 0);
+    krb5_principal original = entry.princ;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    will_return(ipadb_simple_search, NULL);
+    will_return(ipadb_simple_search, KRB5_KDB_SERVER_INTERNAL_ERR);
+    assert_int_equal(ipadb_make_workload_identity_principal(context, &entry),
+                     KRB5_KDB_SERVER_INTERNAL_ERR);
+    assert_ptr_equal(entry.princ, original);
+    krb5_free_principal(context, entry.princ);
+    krb5_free_context(context);
+}
+
+static void test_workload_identity_realm_discovery(void **state)
+{
+    (void)state;
+    krb5_context context = NULL;
+    krb5_db_entry user = { 0 };
+    struct ipadb_e_data ied = { .magic = IPA_E_DATA_MAGIC };
+    struct ipadb_e_data *out_ied = NULL;
+    krb5_db_entry *out = NULL;
+    X509 *cert = X509_new();
+    assert_non_null(cert);
+    assert_int_equal(krb5_init_context(&context), 0);
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                     &user.princ), 0);
+    user.e_data = (krb5_octet *)&ied;
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
+    /* Shared discovery must not mint a workload identity principal. */
+    will_return(ipadb_get_principal, &user);
+    assert_int_equal(s4u_lookup_cert_user(context, cert, user.princ,
+                                          KRB5_KDB_FLAG_CLIENT |
+                                          KRB5_KDB_FLAG_REFERRAL_OK,
+                                          &out, &out_ied),
+                     0);
+    assert_ptr_equal(out, &user);
+    assert_false(ipadb_is_workload_identity_principal(context, out->princ));
+    assert_ptr_equal(out_ied, &ied);
+    X509_free(cert);
+    krb5_free_principal(context, user.princ);
+    krb5_free_context(context);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1794,6 +2056,29 @@ static void test_workload_identity_mismatch(void **state)
     run_s4u_verify_context_mismatch(find_handler("workload_identity"));
 }
 
+static void test_workload_identity_named_hint(void **state)
+{
+    (void)state;
+    krb5_context context = NULL;
+    krb5_principal hint = NULL;
+    krb5_db_entry *entry = NULL;
+    X509 *cert = X509_new();
+    const struct ipa_s4u_cert_handler *handler =
+        find_handler("workload_identity");
+
+    assert_non_null(cert);
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
+    assert_int_equal(krb5_init_context(&context), 0);
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM", &hint), 0);
+    assert_int_equal(handler->verify_context(
+                         context, handler, cert, hint, KRB5_KDB_FLAG_CLIENT,
+                         NULL, &entry), KRB5KDC_ERR_CLIENT_NAME_MISMATCH);
+    assert_null(entry);
+    X509_free(cert);
+    krb5_free_principal(context, hint);
+    krb5_free_context(context);
+}
+
 static void test_workload_identity_user_not_found(void **state)
 {
     (void)state;
@@ -1808,7 +2093,8 @@ static void test_workload_identity_user_not_found(void **state)
     assert_non_null(cert);
     assert_int_equal(set_cert_name(cert, false, "alice"), 1);
     assert_int_equal(krb5_init_context(&kctx), 0);
-    assert_int_equal(krb5_parse_name(kctx, "alice@EXAMPLE.COM", &hint), 0);
+    assert_int_equal(krb5_build_principal(kctx, &hint, 11U, "EXAMPLE.COM",
+                                          (char *)NULL), 0);
 
     will_return(ipadb_get_principal, NULL);
     /* No Default Trust View fallback in this test. */
@@ -1867,12 +2153,19 @@ int main(void)
         cmocka_unit_test(test_get_s4u_x509_principal_missing_extension),
         cmocka_unit_test(test_get_s4u_x509_principal_full_pipeline),
         cmocka_unit_test(test_get_s4u_x509_principal_full_pipeline_fips),
-        /* workload identity skeleton */
+        /* workload identity issuance */
         cmocka_unit_test(test_workload_identity_mcp),
         cmocka_unit_test(test_workload_identity_httpd),
+        cmocka_unit_test(test_workload_identity_HTTP),
         cmocka_unit_test(test_workload_identity_fips),
         cmocka_unit_test(test_workload_identity_mismatch),
+        cmocka_unit_test(test_workload_identity_named_hint),
         cmocka_unit_test(test_workload_identity_user_not_found),
+        cmocka_unit_test(test_make_wi_principal),
+        cmocka_unit_test(test_make_wi_invalid_uid),
+        cmocka_unit_test(test_make_wi_ineligible_user),
+        cmocka_unit_test(test_make_wi_lookup_failure),
+        cmocka_unit_test(test_workload_identity_realm_discovery),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

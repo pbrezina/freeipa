@@ -7,7 +7,7 @@ The service must already have a TGT in its current credential cache. The
 temporary KRB5CCNAME override is a development workaround and is not safe
 for overlapping impersonation contexts in threads or asynchronous tasks.
 
-BOT issuance, OAuth2 tokens, and workload metadata are not implemented yet.
+OAuth2 tokens and workload metadata are not implemented yet.
 The result always reports the principal actually returned by the KDC.
 """
 
