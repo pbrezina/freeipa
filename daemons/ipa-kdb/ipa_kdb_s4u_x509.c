@@ -1567,7 +1567,7 @@ oidc_s4u_verify_context(krb5_context kcontext,
     return 0;
 }
 
-/* Resolve the original user without asserting authentication details. */
+/* Issue a workload identity without asserting authentication details. */
 static krb5_error_code
 workload_identity_s4u_verify_context(
     krb5_context kcontext,
@@ -1578,13 +1578,37 @@ workload_identity_s4u_verify_context(
     const void *svc_context,
     krb5_db_entry **entry_out)
 {
+    krb5_db_entry *user_entry = NULL;
     struct ipadb_e_data *ied = NULL;
+    krb5_error_code ret;
 
     (void)h;
     (void)svc_context;
 
-    return s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
-                                entry_out, &ied);
+    /*
+     * MIT adopts the returned principal only when the S4U request has no
+     * user-name components. The certificate still identifies the original
+     * user. Reject named requests rather than issue ordinary user tickets.
+     */
+    if (hint_princ->length != 0) {
+        return KRB5KDC_ERR_CLIENT_NAME_MISMATCH;
+    }
+
+    ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
+                               &user_entry, &ied);
+    if (ret) {
+        return ret;
+    }
+
+    ret = ipadb_make_workload_identity_principal(kcontext, user_entry);
+    if (ret) {
+        ipadb_free_principal(kcontext, user_entry);
+        return ret;
+    }
+
+    *entry_out = user_entry;
+
+    return 0;
 }
 
 /* ------------------------------------------------------------------ *

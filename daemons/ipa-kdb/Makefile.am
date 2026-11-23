@@ -60,7 +60,8 @@ ipadb_la_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_s4u_x509.h
+ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_s4u_x509.h \
+	ipa_kdb_workload_identity.c
 endif
 
 ipadb_la_LDFLAGS = 		\
@@ -121,7 +122,7 @@ ipa_kdb_tests_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c
+ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c
 endif
 
 ipa_kdb_tests_CFLAGS = $(CMOCKA_CFLAGS)
@@ -151,9 +152,11 @@ ipa_kdb_s4u_x509_tests_SOURCES = \
 	tests/ipa_kdb_s4u_x509_tests.h \
 	ipa_kdb_s4u_x509.c	\
 	ipa_kdb_s4u_x509.h	\
+	ipa_kdb_workload_identity.c \
 	$(NULL)
 ipa_kdb_s4u_x509_tests_CPPFLAGS = $(AM_CPPFLAGS)
 ipa_kdb_s4u_x509_tests_CFLAGS = $(CMOCKA_CFLAGS)
+ipa_kdb_s4u_x509_tests_LDFLAGS = -Wl,--wrap=krb5_c_random_make_octets
 ipa_kdb_s4u_x509_tests_LDADD =  \
 	$(CMOCKA_LIBS)		\
 	$(KRB5_LIBS)		\
