@@ -27,6 +27,8 @@ Public API
   build_attestation_cert()     SSH-specific attestation cert
   build_oidc_attestation_cert()
                                OIDC-specific attestation cert
+  build_workload_identity_attestation_cert()
+                               workload identity attestation cert
   build_service_attestation_cert()
                                generic attestation cert for any service type
   acquire_s4u_creds()          GSSAPI S4U2Self acquisition
@@ -44,6 +46,7 @@ from .keytab import KeytabEntry, get_principal_keytab_key
 from .cert import (
     build_attestation_cert,
     build_oidc_attestation_cert,
+    build_workload_identity_attestation_cert,
     build_service_attestation_cert,
 )
 from .gss import acquire_s4u_creds, request_s4u_proxy
@@ -53,6 +56,7 @@ __all__ = [
     "get_principal_keytab_key",
     "build_attestation_cert",
     "build_oidc_attestation_cert",
+    "build_workload_identity_attestation_cert",
     "build_service_attestation_cert",
     "acquire_s4u_creds",
     "request_s4u_proxy",
