@@ -78,6 +78,73 @@ commands.
 
 Exact administration commands and OAuth2 configuration are TODO.
 
+### Python service API
+
+Applications use `ipalib.workload_identity` to acquire and use a workload
+identity without handling attestation certificates, GSSAPI credentials, or
+credential caches themselves:
+
+```python
+from ipalib.workload_identity import acquire_kerberos_workload_identity
+
+with acquire_kerberos_workload_identity(
+    user="alice@EXAMPLE.COM",
+    service_pubkey="/certs/mcp.crt",
+    keytab_path="/certs/mcp.keytab",
+) as identity:
+    ssh.connect(
+        hostname="server.example.com",
+        username=identity.principal,
+        gss_auth=True,
+    )
+```
+
+The initial API is:
+
+```python
+def acquire_kerberos_workload_identity(
+    user: str,
+    service_pubkey,
+    *,
+    keytab_path: str | None = None,
+) -> IPAWorkloadIdentity:
+    ...
+```
+
+- The service must already have acquired its TGT. Its principal is inferred
+  from those credentials; this API does not perform a separate `kinit`.
+- `user` is the realm-qualified original user principal.
+- `service_pubkey` accepts a cryptography public-key object or a path to a PEM
+  public-key or certificate file.
+- `keytab_path` identifies the service keytab used for attestation signing.
+  When omitted, the default keytab is used.
+- Entering the context obtains S4U2Self credentials and makes them available to
+  Kerberos-aware clients for the duration of the block.
+- `acquire_kerberos_workload_identity` is a factory for the single-use
+  `IPAWorkloadIdentity` context manager. Its constructor performs no acquisition;
+  `__enter__` acquires credentials and returns the identity itself, and
+  `__exit__` cleans up owned resources.
+- `IPAWorkloadIdentity` initially exposes only `principal`, the actual principal
+  string returned by the KDC, as a read-only property after successful entry.
+  Callers do not construct the workload identity principal name.
+
+On exit, the context restores the previous credential-cache selection, destroys
+its temporary cache and the S4U tickets stored there, releases its owned GSSAPI
+credentials, and removes temporary files. Cleanup runs on normal exit,
+exceptions, and partial acquisition failure. The service's original TGT and
+cache are left intact. Local credential destruction does not revoke copies
+elsewhere or terminate already-established authenticated sessions.
+
+A separate temporary cache is an internal development workaround for an MIT
+Kerberos issue, not part of the public API. During development it is selected
+through the process-wide `KRB5CCNAME` environment variable, so impersonation
+contexts must not overlap across threads or asynchronous tasks. The workaround
+will be removed before production without changing the application-facing API.
+
+TODO: extend the API with the OBO token and workload metadata required by the
+production workflow. The initial API alone is not a production-ready workload
+identity exchange.
+
 ## Design
 
 ### Scope
@@ -261,6 +328,9 @@ schema or domain-level requirements.
 | SSH login as a workload identity | User UID, GID, and groups are retained; workload identity username and substituted shell are used |
 | Direct user login or ordinary S4U use | Existing behavior is unchanged |
 | Token handling and diagnostics | Bearer tokens do not appear in downstream context or logs |
+| Python API with an existing service TGT and either public-key input form | Acquisition uses the service identity and returns the KDC-issued principal |
+| Normal exit or exception inside the Python API context | Prior cache selection is restored; temporary S4U tickets, cache, and owned credential handles are destroyed or released |
+| Partial Python API acquisition failure | Temporary resources are cleaned up and the service's original TGT/cache remain intact |
 
 Context propagation, lifetime, and mixed-version scenarios will be added when
 their TODOs are resolved.
