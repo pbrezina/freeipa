@@ -35,6 +35,8 @@
 /* Fake context used across tests */
 struct ipadb_context g_fake_ctx = {
     .magic = IPA_CONTEXT_MAGIC,
+    .realm = "EXAMPLE.COM",
+    .base = "dc=example,dc=com",
 };
 
 int krb5_klog_syslog(int l, const char *format, ...)
@@ -87,6 +89,13 @@ krb5_error_code ipadb_simple_search(struct ipadb_context *ipactx,
                                     char *filter, char **attrs,
                                     LDAPMessage **res)
 {
+    if (scope == LDAP_SCOPE_BASE) {
+        check_expected_ptr(basedn);
+        check_expected_ptr(filter);
+        assert_string_equal(attrs[0], "uidNumber");
+        assert_null(attrs[1]);
+    }
+
     *res = (LDAPMessage *)mock();
 
     return (krb5_error_code)(uintptr_t)mock();
@@ -123,7 +132,12 @@ krb5_dbe_decrypt_key_data(krb5_context context,
     return 0;
 }
 
-/* LDAP stubs used by verify_host_key_registered() */
+/* LDAP stubs shared by attestation and workload issuance tests. */
+
+int ldap_count_entries(LDAP *ld, LDAPMessage *chain)
+{
+    return (int)mock();
+}
 
 LDAPMessage *ldap_first_entry(LDAP *ld, LDAPMessage *chain)
 {
