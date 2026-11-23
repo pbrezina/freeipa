@@ -21,6 +21,7 @@ Required packages on master
 from __future__ import absolute_import
 
 import textwrap
+from contextlib import ExitStack
 
 from ipatests.test_integration.test_trust import BaseTestTrust
 from ipatests.pytest_ipa.integration import tasks
@@ -492,6 +493,158 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
         assert 'ssh-authn:password' in indicators, (
             f"Expected 'ssh-authn:password' in indicators; got {indicators!r}"
         )
+
+    def test_workload_identity_ssh_reuse(self):
+        """Delegate a workload identity to SSH, then reacquire it unchanged."""
+        hostname = self.master.hostname
+        realm = self.master.domain.realm
+        service = f'mcp-workload-test/{hostname}'
+        keytab = '/etc/ipa/s4u_x509_workload_identity.keytab'
+        rule = 's4u-workload-test'
+        target = 's4u-workload-test-target'
+
+        def remove(*args):
+            tasks.kinit_admin(self.master)
+            self.master.run_command(['ipa', *args], raiseonerr=False)
+
+        tasks.kinit_admin(self.master)
+        with ExitStack() as cleanup:
+            self.master.run_command(['ipa', 'service-add', service])
+            cleanup.callback(remove, 'service-del', service)
+            self.master.run_command([
+                'ipa', 'service-mod', service,
+                '--ok-to-auth-as-delegate=true',
+            ])
+            self.master.run_command([
+                'ipa', 'service-add-attestation-key', service,
+                '--pubkey', self.attest_pubkey_path,
+                '--type', 'workload_identity',
+            ])
+            cleanup.callback(
+                self.master.run_command, ['rm', '-f', keytab],
+                raiseonerr=False,
+            )
+            self.master.run_command([
+                'ipa-getkeytab', '-s', hostname, '-k', keytab, '-p', service,
+            ])
+            self.master.run_command([
+                'ipa', 'servicedelegationtarget-add', target,
+            ])
+            cleanup.callback(remove, 'servicedelegationtarget-del', target)
+            self.master.run_command(['ipa', 'servicedelegationrule-add', rule])
+            cleanup.callback(remove, 'servicedelegationrule-del', rule)
+            self.master.run_command([
+                'ipa', 'servicedelegationrule-add-member', rule,
+                f'--principals={service}',
+            ])
+            self.master.run_command([
+                'ipa', 'servicedelegationtarget-add-member', target,
+                f'--principals=host/{hostname}',
+            ])
+            self.master.run_command([
+                'ipa', 'servicedelegationrule-add-target', rule,
+                f'--servicedelegationtargets={target}',
+            ])
+
+            script = textwrap.dedent(f"""\
+                import os
+                import re
+                import subprocess
+                import sys
+                from pathlib import Path
+                from tempfile import TemporaryDirectory
+                import gssapi
+                from cryptography.hazmat.primitives.serialization import (
+                    load_ssh_public_key,
+                )
+                from ipalib.workload_identity import (
+                    acquire_kerberos_workload_identity,
+                )
+                from ipalib.x509_attestation import (
+                    acquire_s4u_creds, build_attestation_cert,
+                    get_host_keytab_key,
+                )
+
+                host = 'host/' + {hostname!r} + '@' + {realm!r}
+                host_name = gssapi.Name(
+                    host, name_type=gssapi.NameType.kerberos_principal,
+                )
+                acceptor = gssapi.Credentials(
+                    name=host_name, usage='accept',
+                    store={{'keytab': '/etc/krb5.keytab'}},
+                )
+
+                def accept(token):
+                    context = gssapi.SecurityContext(
+                        creds=acceptor, usage='accept',
+                    )
+                    context.step(token)
+                    return str(context.initiator_name)
+
+                with TemporaryDirectory(prefix='ipa-workload-') as directory:
+                    service_cache = 'FILE:' + directory + '/service'
+                    os.environ['KRB5CCNAME'] = service_cache
+                    subprocess.run([
+                        'kinit', '-f', '-k', '-t', {keytab!r},
+                        {service!r} + '@' + {realm!r},
+                    ], check=True)
+                    with acquire_kerberos_workload_identity(
+                        {self.ipa_test_user!r} + '@' + {realm!r},
+                        {self.attest_pubkey_path!r}, keytab_path={keytab!r},
+                    ) as identity:
+                        wi_princ = identity.principal
+                        name, wi_realm = wi_princ.rsplit('@', 1)
+                        # Verify compatibility with the current name encoding.
+                        assert re.fullmatch(
+                            r'BOT-[1-9][0-9]*-[0-9a-f]{{16}}', name,
+                        )
+                        assert len(name) <= 32 and wi_realm == {realm!r}
+                        creds = gssapi.Credentials(usage='initiate')
+                        proxy = gssapi.SecurityContext(
+                            name=host_name, creds=creds, usage='initiate',
+                            mech=gssapi.MechType.kerberos,
+                        )
+                        incoming = accept(proxy.step())
+                        assert incoming == wi_princ
+                    assert os.environ['KRB5CCNAME'] == service_cache
+
+                    # SSH attests the workload identity using its own TGT.
+                    os.environ['KRB5CCNAME'] = 'FILE:' + directory + '/ssh'
+                    subprocess.run([
+                        'kinit', '-k', '-t', '/etc/krb5.keytab', host,
+                    ], check=True)
+                    public_key = load_ssh_public_key(Path(
+                        '/etc/ssh/ssh_host_ecdsa_key.pub',
+                    ).read_bytes())
+                    entry = get_host_keytab_key({hostname!r}, {realm!r})
+                    cert = build_attestation_cert(
+                        user=incoming, auth_method='gssapi',
+                        session_id=os.urandom(32), host_pubkey=public_key,
+                        keytab_entry=entry,
+                    )
+                    ssh_creds = acquire_s4u_creds(
+                        cert, host, keytab_path='/etc/krb5.keytab',
+                    )
+                    assert str(ssh_creds.name) == wi_princ
+                    context = gssapi.SecurityContext(
+                        name=host_name, creds=ssh_creds, usage='initiate',
+                    )
+                    assert accept(context.step()) == wi_princ
+
+                    # A workload identity must not become a password AS alias.
+                    denied = subprocess.run(
+                        ['kinit', '-c', 'FILE:' + directory + '/denied',
+                         wi_princ],
+                        input=sys.stdin.read(),
+                        text=True, capture_output=True,
+                    )
+                    assert denied.returncode != 0
+                    print('Workload identity preserved through SSH S4U2Self')
+            """)
+            self.master.run_command(
+                ['python3', '-c', script],
+                stdin_text=self.ipa_test_password + '\n',
+            )
 
     def test_ssh_attestation_ad_user_no_override(self):
         """

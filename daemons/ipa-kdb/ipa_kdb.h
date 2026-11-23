@@ -345,9 +345,12 @@ krb5_error_code ipadb_multibase_search(struct ipadb_context *ipactx,
 /* PRINCIPALS FUNCTIONS */
 #ifdef BUILD_IPA_S4U_X509
 bool ipadb_is_workload_identity_principal(krb5_context context,
-                            krb5_const_principal principal);
+                                          krb5_const_principal principal);
 krb5_error_code ipadb_make_workload_identity_principal(krb5_context context,
-                                        krb5_db_entry *entry);
+                                                      krb5_db_entry *entry);
+krb5_error_code ipadb_get_workload_identity_principal(
+    krb5_context context, krb5_const_principal principal,
+    unsigned int flags, krb5_db_entry **entry_out);
 #endif
 
 krb5_error_code ipadb_get_principal(krb5_context kcontext,

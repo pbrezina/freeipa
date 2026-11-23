@@ -175,6 +175,10 @@ static int teardown(void **state)
     ipa_ctx = ipadb_get_context(test_ctx->krb5_ctx);
     assert_non_null(ipa_ctx);
     ipadb_mspac_struct_free(&ipa_ctx->mspac);
+    krb5_free_principal(test_ctx->krb5_ctx, ipa_ctx->local_tgs);
+    ipa_ctx->local_tgs = NULL;
+    krb5_free_default_realm(test_ctx->krb5_ctx, ipa_ctx->realm);
+    ipa_ctx->realm = NULL;
 
     krb5_db_fini(test_ctx->krb5_ctx);
     krb5_free_context(test_ctx->krb5_ctx);
@@ -1441,9 +1445,57 @@ static void test_trust_index_integrated(void **state)
     assert_int_equal(kerr, KRB5_KDB_NOENTRY);
 }
 
+#ifdef BUILD_IPA_S4U_X509
+static void test_wi_lookup_contexts(void **state)
+{
+    struct test_ctx *test_ctx = *state;
+    krb5_context context = test_ctx->krb5_ctx;
+    struct ipadb_context *ipactx = ipadb_get_context(context);
+    const unsigned int denied[] = {
+        0, KRB5_KDB_FLAG_CLIENT,
+        KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_REFERRAL_OK,
+        KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_MAP_PRINCIPALS,
+        KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_PROTOCOL_TRANSITION,
+        KRB5_KDB_FLAG_CONSTRAINED_DELEGATION,
+        KRB5_KDB_FLAG_CLIENT | KRB5_KDB_FLAG_CONSTRAINED_DELEGATION |
+        KRB5_KDB_FLAG_REFERRAL_OK,
+    };
+    krb5_principal wi_princ = NULL;
+    krb5_db_entry *entry = NULL;
+    assert_int_equal(krb5_parse_name(
+                         context, "krbtgt/EXAMPLE.COM@EXAMPLE.COM",
+                         &ipactx->local_tgs), 0);
+    assert_int_equal(krb5_parse_name(
+                         context, "BOT-123456-0123456789abcdef@EXAMPLE.COM",
+                         &wi_princ), 0);
+    for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
+        assert_int_equal(ipadb_get_principal(context, wi_princ, denied[i],
+                                             &entry),
+                         KRB5_KDB_NOENTRY);
+        assert_null(entry);
+    }
+
+    /* Even an allowed context must reject a foreign workload identity. */
+    krb5_free_principal(context, wi_princ);
+    assert_int_equal(krb5_parse_name(
+                         context, "BOT-123456-0123456789abcdef@FOREIGN.COM",
+                         &wi_princ), 0);
+    assert_int_equal(ipadb_get_principal(
+                         context, wi_princ, KRB5_KDB_FLAG_CLIENT |
+                         KRB5_KDB_FLAG_CONSTRAINED_DELEGATION, &entry),
+                     KRB5_KDB_NOENTRY);
+    assert_null(entry);
+    krb5_free_principal(context, wi_princ);
+}
+#endif
+
 int main(int argc, const char *argv[])
 {
     const struct CMUnitTest tests[] = {
+#ifdef BUILD_IPA_S4U_X509
+        cmocka_unit_test_setup_teardown(test_wi_lookup_contexts,
+                                        setup, teardown),
+#endif
         cmocka_unit_test_setup_teardown(test_get_authz_data_types,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_filter_logon_info,

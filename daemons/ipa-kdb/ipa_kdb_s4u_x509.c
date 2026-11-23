@@ -1193,6 +1193,26 @@ s4u_lookup_cert_user(krb5_context kcontext,
     }
 
     /*
+     * Compare the certificate and hint before resolving a workload identity
+     * principal to its backing user. Retain the requested principal, not the
+     * backing user's name.
+     */
+    if (ipadb_is_workload_identity_principal(kcontext, user_princ)) {
+        ret = ipadb_get_workload_identity_principal(kcontext, user_princ,
+                                                    flags, &user_entry);
+        krb5_free_principal(kcontext, user_princ);
+        if (ret)
+            return ret;
+        ret = ipadb_get_edata(user_entry, ied_out);
+        if (ret) {
+            ipadb_free_principal(kcontext, user_entry);
+            return ret;
+        }
+        *entry_out = user_entry;
+        return 0;
+    }
+
+    /*
      * Save the fully qualified principal name (user@REALM) before freeing
      * user_princ.  ipaOriginalUid in the Default Trust View uses this form
      * (e.g. "alice@AD.DOMAIN.COM"), so Pass 2 needs the full string.

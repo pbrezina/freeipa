@@ -985,7 +985,7 @@ static krb5_error_code ipadb_parse_ldap_entry(krb5_context kcontext,
     krb5_kvno mkvno = 0;
     char **restrlist;
     char *restring;
-    char *uidstring;
+    char *uidstring = NULL;
     char **authz_data_list;
     char *princ_sid;
     char **acl_list;
@@ -2275,6 +2275,24 @@ krb5_error_code ipadb_get_principal(krb5_context kcontext,
     if (!is_request_for_us(kcontext, ipactx->local_tgs, search_for)) {
         return KRB5_KDB_NOENTRY;
     }
+
+#ifdef BUILD_IPA_S4U_X509
+    if (ipadb_is_workload_identity_principal(kcontext, search_for)) {
+        /*
+         * Only resolve clients of constrained delegation here. In particular,
+         * CLIENT without CONSTRAINED_DELEGATION can be an ordinary AS lookup
+         * or certificate-less S4U2Self and must not expose the owner's keys.
+         * Attested certificate requests call the workload identity resolver
+         * directly.
+         */
+        if (!(flags & KRB5_KDB_FLAG_CLIENT) ||
+            !(flags & KRB5_KDB_FLAG_CONSTRAINED_DELEGATION) ||
+            (flags & KRB5_KDB_FLAG_REFERRAL_OK))
+            return KRB5_KDB_NOENTRY;
+        return ipadb_get_workload_identity_principal(kcontext, search_for,
+                                                     flags, entry);
+    }
+#endif
 
     /* Lookup local names and aliases first. */
     kerr = dbget_princ(kcontext, ipactx, search_for, flags, entry);
@@ -3825,4 +3843,3 @@ done:
     ldap_msgfree(res);
     return kerr;
 }
-

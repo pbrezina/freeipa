@@ -267,22 +267,44 @@ subsequent Kerberos tickets.
 
 The `workload_identity` S4U2Self handler verifies the service attestation,
 resolves an eligible local IPA user, and returns that user's KDB entry with
-its principal replaced by `BOT-<uidNumber>-<random>@REALM`. The random suffix
-is eight cryptographically random bytes encoded as 16 lowercase hexadecimal
-characters. The username fits within 32 characters, including for a full
-32-bit POSIX UID.
+its principal replaced by a generated workload identity principal. The current
+encoding uses eight cryptographically random bytes encoded as 16 lowercase
+hexadecimal characters for the random suffix. The username fits within 32
+characters, including for a full 32-bit POSIX UID.
 
 Only the principal is replaced; the backing account and its authorization
 identity remain unchanged. Certificate-based AS realm discovery does not create
 a workload identity. Ordinary attestation handlers do not create workload
 identities. Workload issuance requires a certificate-only S4U2Self request: MIT
-adopts the returned workload identity name only when the requested user name is
-empty. Named workload requests are rejected rather than silently issuing
-ordinary user credentials.
+adopts the returned workload identity principal name only when the requested
+user name is empty. Named workload requests are rejected rather than silently
+issuing ordinary user credentials.
+
+Workload identity resolution searches active local IPA users by the UID
+embedded in a strictly parsed workload identity principal name and loads the
+backing user's KDB entry. It preserves the complete requested workload identity
+principal, including its random suffix. Thus an SSH attestation naming a
+workload identity obtains credentials for the same workload identity rather
+than the backing user or a newly generated workload identity.
+
+This resolution is available to the certificate-attestation lookup and to
+constrained-delegation client lookups. Ordinary AS/password, server-principal,
+and certificate-less S4U2Self lookups do not resolve virtual workload
+identities. A workload identity certificate's AS realm-discovery request
+receives `PREAUTH_REQUIRED` without a backing account entry, so discovery
+cannot expose the user's login credentials.
+
+SSH authenticates the incoming workload identity ticket, then uses its own
+service credentials to submit an attestation naming that workload identity. The
+new S4U2Self request does not automatically carry the incoming ticket as
+evidence. Workload identity parsing and user mapping do not prove prior
+issuance or expiry; this intermediate implementation relies on the existing
+attestation trust model. Issuance/expiry proof and UID reuse remain unresolved,
+and no process-local workload identity registry is introduced.
 
 OAuth2 validation and workload metadata are not implemented. This intermediate
 implementation trusts the existing service attestation and is not the
-production token exchange described above. workload identity lifetime and
+production token exchange described above. Workload identity lifetime and
 collision handling remain TODO.
 
 ### Production implementation
