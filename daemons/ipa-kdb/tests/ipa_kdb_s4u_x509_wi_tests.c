@@ -922,6 +922,29 @@ static void test_wi_owner_resolution(void **state)
     assert_null(g_last_freed_entry);
 }
 
+static void test_wi_s4u2proxy_resolution(void **state)
+{
+    struct wi_test_state *test = *state;
+    const unsigned int flags = KRB5_KDB_FLAG_CLIENT |
+                               KRB5_KDB_FLAG_CONSTRAINED_DELEGATION |
+                               KRB5_KDB_FLAG_MAP_PRINCIPALS;
+    krb5_db_entry *out = NULL;
+
+    mock_wi_owner(&test->user, "alice@EXAMPLE.COM", flags, true);
+
+    assert_int_equal(
+        ipadb_resolve_workload_identity_for_s4u2proxy(
+            test->context, test->wi_princ, flags, &out),
+        0);
+
+    assert_ptr_equal(out, &test->user);
+    assert_true(
+        krb5_principal_compare(test->context, out->princ, test->wi_princ));
+    assert_ptr_equal(out->e_data, &test->ied);
+    assert_string_equal(test->ied.user, "alice");
+    assert_int_equal(out->max_life, 600);
+}
+
 static void test_wi_owner_principal_fallback(void **state)
 {
     struct wi_test_state *test = *state;
@@ -1293,6 +1316,8 @@ s4u_x509_wi_tests(size_t *count)
 
         cmocka_unit_test(test_workload_identity_realm_discovery),
         cmocka_unit_test_setup_teardown(test_wi_owner_resolution,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_s4u2proxy_resolution,
                                         wi_test_setup, wi_test_teardown),
         cmocka_unit_test_setup_teardown(test_wi_owner_principal_fallback,
                                         wi_test_setup, wi_test_teardown),

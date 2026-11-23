@@ -1089,6 +1089,8 @@ s4u_lookup_cert_user(krb5_context kcontext,
      * Only a confirmed directory miss may become virtual. Keep real accounts,
      * aliases, foreign realms and directory errors on their ordinary path.
      * The certificate/hint comparison above precedes original-user mapping.
+     * ipadb_get_principal() does not resolve virtual names with the CLIENT-only
+     * flags of S4U2Self; the certificate callback permits this separate path.
      */
     if (ret == KRB5_KDB_NOENTRY &&
         ipadb_is_workload_identity_principal(kcontext, user_princ)) {
