@@ -985,7 +985,7 @@ static krb5_error_code ipadb_parse_ldap_entry(krb5_context kcontext,
     krb5_kvno mkvno = 0;
     char **restrlist;
     char *restring;
-    char *uidstring;
+    char *uidstring = NULL;
     char **authz_data_list;
     char *princ_sid;
     char **acl_list;
