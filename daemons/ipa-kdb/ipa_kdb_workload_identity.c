@@ -335,6 +335,7 @@ wi_get_original_user(krb5_context context, struct ipadb_context *ipactx,
         goto done;
     }
 
+    /* A non-workload original principal cannot recurse into virtual lookup. */
     if (!wi_local_principal(ipactx, user_principal) ||
         krb5_princ_size(context, user_principal) != 1 ||
         ipadb_is_workload_identity_principal(context, user_principal)) {
@@ -376,7 +377,7 @@ done:
     return ret;
 }
 
-/* Certificate-attestation fallback after an ordinary principal lookup miss. */
+/* Shared resolver; callers establish a stored miss and an allowed context. */
 krb5_error_code
 ipadb_resolve_workload_identity(krb5_context context,
                                 krb5_const_principal principal,
@@ -421,6 +422,23 @@ ipadb_resolve_workload_identity(krb5_context context,
     *entry_out = entry;
 
     return 0;
+}
+
+krb5_error_code
+ipadb_resolve_workload_identity_for_s4u2proxy(
+    krb5_context context, krb5_const_principal principal,
+    unsigned int flags, krb5_db_entry **entry_out)
+{
+    *entry_out = NULL;
+
+    if (!(flags & KRB5_KDB_FLAG_CLIENT) ||
+        !(flags & KRB5_KDB_FLAG_CONSTRAINED_DELEGATION) ||
+        (flags & KRB5_KDB_FLAG_REFERRAL_OK) ||
+        !ipadb_is_workload_identity_principal(context, principal)) {
+        return KRB5_KDB_NOENTRY;
+    }
+
+    return ipadb_resolve_workload_identity(context, principal, flags, entry_out);
 }
 
 #endif /* BUILD_IPA_S4U_X509 */

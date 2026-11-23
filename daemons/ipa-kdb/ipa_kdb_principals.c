@@ -2284,8 +2284,18 @@ krb5_error_code ipadb_get_principal(krb5_context kcontext,
     if (kerr == KRB5_KDB_NOENTRY) {
         kerr = dbget_alias(kcontext, ipactx, search_for, flags, entry);
     }
-    if (kerr)
+
+#ifdef BUILD_IPA_S4U_X509
+    /* Stored principals and aliases win; only S4U2Proxy clients may be virtual. */
+    if (kerr == KRB5_KDB_NOENTRY) {
+        return ipadb_resolve_workload_identity_for_s4u2proxy(
+            kcontext, search_for, flags, entry);
+    }
+#endif
+
+    if (kerr) {
         return kerr;
+    }
 
     /* If TGS principal, some virtual attributes may be added */
     if (ipadb_is_tgs_princ(kcontext, (*entry)->princ)) {

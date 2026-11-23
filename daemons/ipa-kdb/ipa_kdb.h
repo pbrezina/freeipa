@@ -350,9 +350,15 @@ bool ipadb_is_workload_identity_principal(krb5_context context,
 krb5_error_code ipadb_make_workload_identity_principal(krb5_context context,
                                                        krb5_db_entry *entry);
 
-/* Resolve after a stored-principal miss in certificate-attestation lookup.
+/* Shared resolver for certificate-attestation and S4U2Proxy client lookup.
+ * Call only after a stored-principal miss and checking the lookup context.
  * Preserve the requested workload name while loading its original user. */
 krb5_error_code ipadb_resolve_workload_identity(
+    krb5_context context, krb5_const_principal principal,
+    unsigned int flags, krb5_db_entry **entry_out);
+
+/* Guard the shared resolver for S4U2Proxy client lookup after a stored miss. */
+krb5_error_code ipadb_resolve_workload_identity_for_s4u2proxy(
     krb5_context context, krb5_const_principal principal,
     unsigned int flags, krb5_db_entry **entry_out);
 #endif
