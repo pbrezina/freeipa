@@ -4,10 +4,12 @@
 """
 X.509 attestation certificate assembly for S4U2Self protocol transition.
 
-Provides a shared builder (_build_cert_core) and three public entry points:
+Provides a shared builder (_build_cert_core) and four public entry points:
 
   build_attestation_cert()         — SSH-specific wrapper
   build_oidc_attestation_cert()    — OIDC-specific wrapper
+  build_workload_identity_attestation_cert()
+                                  — workload identity wrapper
   build_service_attestation_cert() — generic, any service type
 
 Design: doc/designs/krb-s4u-x509-assertion.md
@@ -328,6 +330,35 @@ def build_oidc_attestation_cert(
         keytab_entry=keytab_entry,
         authn_context_ext=(OID_OIDC_AUTHN_CONTEXT, authn_context_der),
         cert_lifetime=cert_lifetime,
+    )
+
+
+def build_workload_identity_attestation_cert(
+    user: str,
+    service_pubkey,
+    keytab_entry: KeytabEntry,
+) -> bytes:
+    """
+    Build a DER-encoded workload identity S4U2Self attestation certificate.
+
+    Parameters
+    ----------
+    user:            Realm-qualified, single-component user principal.
+    service_pubkey:  Registered service attestation public key as a
+                     cryptography public key object.
+    keytab_entry:    Signing-key material and issuer principal of the form
+                     service/host@REALM.
+
+    Returns
+    -------
+    DER-encoded X.509 certificate bytes, valid for 300 seconds, with an
+    ephemeral subject public key. No service-specific context is included.
+    """
+    return _build_cert_core(
+        user=user,
+        service_type="workload_identity",
+        host_pubkey=service_pubkey,
+        keytab_entry=keytab_entry,
     )
 
 
