@@ -4,9 +4,10 @@
 """
 X.509 attestation certificate assembly for S4U2Self protocol transition.
 
-Provides a generic builder (_build_cert_core) and two public entry points:
+Provides a shared builder (_build_cert_core) and three public entry points:
 
-  build_attestation_cert()         — SSH-specific wrapper (backward compat)
+  build_attestation_cert()         — SSH-specific wrapper
+  build_oidc_attestation_cert()    — OIDC-specific wrapper
   build_service_attestation_cert() — generic, any service type
 
 Design: doc/designs/krb-s4u-x509-assertion.md
@@ -17,6 +18,8 @@ from datetime import datetime, timezone, timedelta
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+
+from ipapython.kerberos import parse_principal
 
 from .asn1 import (
     OID_KERBEROS_SERVICE_ISSUER_BINDING,
@@ -39,11 +42,11 @@ OID_X520_NAME = x509.ObjectIdentifier("2.5.4.41")
 
 def _build_cert_core(
     user: str,
-    realm: str,
     service_type: str,
     host_pubkey,
     keytab_entry: KeytabEntry,
     *,
+    realm: str | None = None,
     subject_pubkey=None,
     authn_context_ext: tuple[str, bytes] | None = None,
     cert_lifetime: int = 300,
@@ -53,8 +56,10 @@ def _build_cert_core(
 
     Parameters
     ----------
-    user:              Username (cert Subject name and PKINIT SAN).
-    realm:             Kerberos realm.
+    user:              Single-component Kerberos principal, optionally
+                       realm-qualified.
+    realm:             User realm. Required when user has no realm.
+                       Must match the realm in user if both are supplied.
     service_type:      Service identifier: "ssh", "oidc", "pam", etc.
                        Used as HKDF salt prefix and stored in the
                        id-ce-kerberosServiceIssuerBinding extension.
@@ -70,6 +75,25 @@ def _build_cert_core(
     -------
     DER-encoded X.509 certificate bytes.
     """
+    client = parse_principal(user)
+    if not client.is_user or not client.username:
+        raise ValueError("Expected a single-component user principal")
+    if realm is not None and (not realm or "\0" in realm):
+        raise ValueError("Invalid user realm")
+    if client.realm is not None and realm is not None and client.realm != realm:
+        raise ValueError("User principal realm does not match the realm "
+                         "argument")
+    user_realm = client.realm if realm is None else realm
+    if user_realm is None:
+        raise ValueError("User realm is required for an unqualified user")
+
+    issuer = parse_principal(keytab_entry.principal)
+    if (len(issuer.components) != 2 or not all(issuer.components)
+            or not issuer.realm):
+        raise ValueError("Expected an issuer principal of the form "
+                         "service/host@REALM")
+    issuer_name = keytab_entry.principal
+
     if cert_lifetime > CERT_LIFETIME_MAX:
         cert_lifetime = CERT_LIFETIME_MAX
 
@@ -82,13 +106,9 @@ def _build_cert_core(
             "pass subject_pubkey=None to use an ephemeral P-256 key"
         )
 
-    # Extract hostname from "host/<hostname>@<realm>"
-    hostname = keytab_entry.principal.split('/')[1].split('@')[0]
-    principal = keytab_entry.principal
-
-    # Derive the attestation signing key from keytab IKM.
+    # Derive the signing key from the issuer's identity, not the user's.
     signing_key = derive_signing_key(
-        keytab_entry.key, hostname, realm,
+        keytab_entry.key, issuer.hostname, issuer.realm,
         keytab_entry.kvno, fips_mode, service_type,
     )
     fips = signing_key_is_fips(signing_key)
@@ -101,14 +121,14 @@ def _build_cert_core(
 
     # Compute the issuer binding signature.
     binding_sig = compute_binding_signature(
-        signing_key, host_spki_der, principal,
+        signing_key, host_spki_der, issuer_name,
         keytab_entry.kvno, service_type,
     )
 
     # Build the issuer binding extension.
     issuer_binding_der = encode_issuer_binding(
         service_type=service_type,
-        principal=principal,
+        principal=issuer_name,
         enctype=keytab_entry.enctype,
         kvno=keytab_entry.kvno,
         fips_mode=fips,
@@ -130,10 +150,10 @@ def _build_cert_core(
         .not_valid_before(now)
         .not_valid_after(now + timedelta(seconds=cert_lifetime))
         .issuer_name(x509.Name([
-            x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, principal),
+            x509.NameAttribute(x509.NameOID.COMMON_NAME, issuer_name),
         ]))
         .subject_name(x509.Name([
-            x509.NameAttribute(OID_X520_NAME, user),
+            x509.NameAttribute(OID_X520_NAME, client.username),
         ]))
         .public_key(actual_subject_key)
         .add_extension(
@@ -166,7 +186,7 @@ def _build_cert_core(
             x509.SubjectAlternativeName([
                 x509.OtherName(
                     type_id=x509.ObjectIdentifier(OID_PKINIT_SAN),
-                    value=encode_pkinit_san_value(user, realm),
+                    value=encode_pkinit_san_value(client.username, user_realm),
                 ),
             ]),
             critical=True,
@@ -207,12 +227,12 @@ def _build_cert_core(
 
 def build_attestation_cert(
     user: str,
-    realm: str,
     auth_method: str,
     session_id: bytes,
     host_pubkey,                       # cryptography public key object
     keytab_entry: KeytabEntry,
     *,
+    realm: str | None = None,
     subject_pubkey=None,         # user's public key (pubkey auth) or None
     key_fingerprint: str | None = None,
     client_address: str | None = None,
@@ -223,8 +243,9 @@ def build_attestation_cert(
 
     Parameters
     ----------
-    user:            SSH username (cert Subject name and PKINIT SAN).
-    realm:           Kerberos realm.
+    user:            Single-component Kerberos principal, optionally qualified.
+    realm:           User realm if not present in user; must agree if both
+                     are supplied.
     auth_method:     "publickey", "password", or "keyboard-interactive".
     session_id:      SSH session ID bytes (random 32 bytes for non-SSH use).
     host_pubkey:     SSH host public key as a cryptography public key object.
@@ -258,12 +279,12 @@ def build_attestation_cert(
 
 def build_oidc_attestation_cert(
     user: str,
-    realm: str,
     issuer: str,
     access_token_hash: bytes,
     host_pubkey,                    # cryptography public key object
     keytab_entry: KeytabEntry,
     *,
+    realm: str | None = None,
     amr: list[str] | None = None,
     client_id: str | None = None,
     client_address: str | None = None,
@@ -274,8 +295,10 @@ def build_oidc_attestation_cert(
 
     Parameters
     ----------
-    user:               Username (cert Subject name and PKINIT SAN).
-    realm:              Kerberos realm.
+    user:               Single-component Kerberos principal, optionally
+                        realm-qualified.
+    realm:              User realm if not present in user; must agree if both
+                        are supplied.
     issuer:             OIDC issuer URL (e.g. "https://idp.example.com").
     access_token_hash:  SHA-256 digest of the OIDC access token (32 bytes).
     host_pubkey:        Service host public key (cryptography public key).
@@ -310,11 +333,11 @@ def build_oidc_attestation_cert(
 
 def build_service_attestation_cert(
     user: str,
-    realm: str,
     service_type: str,
     host_pubkey,
     keytab_entry: KeytabEntry,
     *,
+    realm: str | None = None,
     subject_pubkey=None,
     authn_context_ext: tuple[str, bytes] | None = None,
     cert_lifetime: int = 300,
@@ -329,8 +352,10 @@ def build_service_attestation_cert(
 
     Parameters
     ----------
-    user:              Username (cert Subject name and PKINIT SAN).
-    realm:             Kerberos realm.
+    user:              Single-component Kerberos principal, optionally
+                       realm-qualified.
+    realm:             User realm if not present in user; must agree if both
+                       are supplied.
     service_type:      Service identifier, e.g. "pam".
                        Determines the HKDF salt, binding label, and the
                        serviceType field in the issuer binding extension.

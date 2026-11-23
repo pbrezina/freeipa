@@ -149,13 +149,19 @@ A full working CLI demonstrating the pipeline is in `doc/examples/s4u-x509/`.
 |--------|-------------|
 | `KeytabEntry` | Dataclass: `principal`, `kvno`, `enctype`, `key` (raw bytes) |
 | `get_host_keytab_key(hostname, realm, keytab_path=None, fips_mode=False, service_type="host")` | Open keytab; select the highest-preference AES entry for `<service_type>/<hostname>@<realm>`; return `KeytabEntry`.  Pass `service_type="service"` (or any other Kerberos service name prefix) when the keytab holds a non-host principal. |
-| `build_attestation_cert(user, realm, auth_method, session_id, host_pubkey, keytab_entry, ...)` | SSH-specific pipeline.  Encodes `SshAuthnContext`, derives signing key with salt `"ssh-attestation-v1"`, and builds the certificate.  Keyword args: `subject_pubkey`, `key_fingerprint`, `client_address`, `cert_lifetime`. |
-| `build_oidc_attestation_cert(user, realm, issuer, access_token_hash, host_pubkey, keytab_entry, ...)` | OIDC-specific pipeline.  Encodes `OidcAuthnContext` with `issuer`, `access_token_hash`, and optional RFC 8176 `amr` list.  Derives signing key with salt `"oidc-attestation-v1"`.  Keyword args: `amr`, `client_id`, `client_address`, `cert_lifetime`. |
-| `build_service_attestation_cert(user, realm, service_type, host_pubkey, keytab_entry, ...)` | Generic pipeline for any service type.  Salt `"{service_type}-attestation-v1"` provides cryptographic domain separation.  Keyword args: `subject_pubkey`, `authn_context_ext`, `cert_lifetime`. |
+| `build_attestation_cert(user, auth_method, session_id, host_pubkey, keytab_entry, *, realm=None, ...)` | SSH-specific pipeline.  Encodes `SshAuthnContext`, derives signing key with salt `"ssh-attestation-v1"`, and builds the certificate.  Other keyword args: `subject_pubkey`, `key_fingerprint`, `client_address`, `cert_lifetime`. |
+| `build_oidc_attestation_cert(user, issuer, access_token_hash, host_pubkey, keytab_entry, *, realm=None, ...)` | OIDC-specific pipeline.  Encodes `OidcAuthnContext` with `issuer`, `access_token_hash`, and optional RFC 8176 `amr` list.  Derives signing key with salt `"oidc-attestation-v1"`.  Other keyword args: `amr`, `client_id`, `client_address`, `cert_lifetime`. |
+| `build_service_attestation_cert(user, service_type, host_pubkey, keytab_entry, *, realm=None, ...)` | Generic pipeline for any service type.  Salt `"{service_type}-attestation-v1"` provides cryptographic domain separation.  Other keyword args: `subject_pubkey`, `authn_context_ext`, `cert_lifetime`. |
 | `acquire_s4u_creds(cert_der, host_principal, keytab_path=None)` | Import `cert_der` as a `GSS_KRB5_NT_X509_CERT` GSSAPI name; call `gss_acquire_cred_impersonate_name`; return the resulting impersonated `gssapi.Credentials`. |
 | `request_s4u_proxy(s4u_creds, proxy_target)` | Initiate a GSSAPI security context with the S4U2Self credentials toward `proxy_target`; triggers S4U2Proxy TGS-REQ internally; return the initial AP-REQ token bytes. |
 
-Both certificate builders cap `cert_lifetime` at 300 seconds
+The builders take a single-component Kerberos user principal. Pass either
+`user="alice", realm="EXAMPLE.COM"` or `user="alice@EXAMPLE.COM"`. If the realm
+is supplied in both places it must match; an unqualified user requires an
+explicit `realm`. The user realm goes in the PKINIT SAN. Signing-key derivation
+uses the issuer realm from `keytab_entry.principal`, which can be different.
+
+The certificate builders cap `cert_lifetime` at 300 seconds
 (`CERT_LIFETIME_MAX`).  FIPS mode is detected automatically from
 `/proc/sys/crypto/fips_enabled`; in FIPS mode Ed25519 is replaced by ECDSA
 P-256 throughout and AES-128 keytab entries (enctypes 17 and 19) are rejected.
@@ -266,8 +272,7 @@ with open("/etc/pam-service/service.pub", "rb") as f:
     service_pubkey = load_public_key(f.read())
 
 cert_der = build_service_attestation_cert(
-    user="alice",
-    realm="EXAMPLE.COM",
+    user="alice@EXAMPLE.COM",
     service_type="pam",
     host_pubkey=service_pubkey,
     keytab_entry=keytab_entry,
