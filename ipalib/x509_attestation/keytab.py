@@ -4,7 +4,7 @@
 """
 Keytab enumeration and entry selection via direct libkrb5 ctypes bindings.
 
-Mirrors ssh_gssapi_s4u_x509_get_keytab_key() in gss-s4u-x509-keytab.c.
+Uses the current key version before applying encryption-type preferences.
 """
 
 import ctypes
@@ -51,10 +51,12 @@ def get_host_keytab_key(
     but not the Kerberos realm of the service (e.g. when the user realm
     differs from the service realm in an AD-trust scenario).
 
-    Selection rules (matching gss-s4u-x509-keytab.c):
+    Selection rules:
+      - use the newest KVNO of each matching principal
       - enctype must be 17–20 (AES variants only)
       - in FIPS mode enctypes 17 and 19 (AES-128) are skipped
       - highest preference score wins; ties broken by first-seen
+      - never fall back to an older KVNO without a permitted current key
 
     Raises LookupError when no suitable entry is found.
     Raises ipapython.kerberos.KRB5Error on any libkrb5 failure.
@@ -63,11 +65,7 @@ def get_host_keytab_key(
     keytab = krb5lib.krb5_keytab()
     want = krb5lib.krb5_principal()
 
-    best_key: bytes | None = None
-    best_kvno: int = 0
-    best_enctype: int = 0
-    best_pref = -1
-    best_realm: str = realm or ""
+    candidates: dict[str, tuple[int, int, KeytabEntry | None]] = {}
 
     # Prefix used for realm-agnostic matching when realm is None.
     prefix = (f"{service_type}/{hostname}@".encode()
@@ -104,29 +102,32 @@ def get_host_keytab_key(
                         if krb5lib.krb5_principal_compare(
                                 context, want, entry.principal) != 1:
                             continue
-                        entry_realm = realm
-                    else:
-                        # Realm-agnostic: unparse and check the prefix.
-                        name_ptr = ctypes.c_char_p()
-                        try:
-                            krb5lib.krb5_unparse_name(
-                                context, entry.principal,
-                                ctypes.byref(name_ptr))
-                            # c_char_p.value is bytes|None at runtime but
-                            # pylint infers the ctypes descriptor; disable
-                            # no-member for the two method calls below.
-                            name = name_ptr.value
-                            # pylint: disable=no-member
-                            if not name or not name.startswith(prefix):
-                                # pylint: enable=no-member
-                                continue
-                            # Copy realm before freeing name_ptr.
-                            entry_realm = name.decode().split('@', 1)[1]
-                            # pylint: enable=no-member
-                        finally:
-                            if name_ptr.value is not None:
-                                krb5lib.krb5_free_unparsed_name(
-                                    context, name_ptr)
+
+                    name_ptr = ctypes.c_char_p()
+                    try:
+                        krb5lib.krb5_unparse_name(
+                            context, entry.principal, ctypes.byref(name_ptr))
+                        name = name_ptr.value
+
+                        if not name or (prefix and not name.startswith(prefix)):
+                            continue
+
+                        principal = name.decode()
+                    finally:
+                        if name_ptr.value is not None:
+                            krb5lib.krb5_free_unparsed_name(context, name_ptr)
+
+                    version, best_pref, _ = candidates.get(
+                        principal, (-1, 0, None),
+                    )
+
+                    if entry.vno < version:
+                        continue
+
+                    if entry.vno > version:
+                        # A newer version invalidates even a stronger old key.
+                        best_pref = 0
+                        candidates[principal] = (entry.vno, 0, None)
 
                     enctype = entry.key.enctype
                     pref = _ENCTYPE_PREF.get(enctype, 0)
@@ -134,13 +135,13 @@ def get_host_keytab_key(
                         continue
 
                     if pref > best_pref:
-                        best_pref = pref
-                        best_enctype = enctype
-                        best_kvno = entry.vno
-                        best_key = bytes(
-                            entry.key.contents[:entry.key.length]
+                        candidates[principal] = (
+                            entry.vno, pref,
+                            KeytabEntry(
+                                principal, entry.vno, enctype,
+                                bytes(entry.key.contents[:entry.key.length]),
+                            ),
                         )
-                        best_realm = entry_realm
                 finally:
                     krb5lib.krb5_free_keytab_entry_contents(
                         context, ctypes.byref(entry)
@@ -156,7 +157,14 @@ def get_host_keytab_key(
         if context:
             krb5lib.krb5_free_context(context)
 
-    if best_key is None:
+    selected = max(
+        (candidate for candidate in candidates.values()
+         if candidate[2] is not None),
+        key=lambda candidate: candidate[1],
+        default=None,
+    )
+
+    if selected is None:
         if realm is not None:
             desc = f"{service_type}/{hostname}@{realm}"
         else:
@@ -166,9 +174,4 @@ def get_host_keytab_key(
             msg += " in FIPS mode (AES-128 enctypes 17 and 19 are rejected)"
         raise LookupError(msg)
 
-    return KeytabEntry(
-        principal=f"{service_type}/{hostname}@{best_realm}",
-        kvno=best_kvno,
-        enctype=best_enctype,
-        key=best_key,
-    )
+    return selected[2]
