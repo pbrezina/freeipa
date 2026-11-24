@@ -48,6 +48,7 @@ from ipalib.util import (
     remove_sshpubkey_from_output_list_post,
     add_sshpubkey_to_attrs_pre,
     set_krbcanonicalname,
+    check_principal_namespace,
     check_principal_realm_in_trust_namespace,
     ensure_last_krbprincipalname,
     ensure_krbcanonicalname_set
@@ -619,6 +620,8 @@ class baseuser_add(LDAPCreate):
                             **options):
         assert isinstance(dn, DN)
         set_krbcanonicalname(entry_attrs)
+        check_principal_namespace(self.api, entry_attrs)
+
         self.obj.convert_usercertificate_pre(entry_attrs)
         if entry_attrs.get('ipatokenradiususername', None):
             add_missing_object_class(ldap, 'ipatokenradiusproxyuser', dn,
@@ -811,6 +814,11 @@ class baseuser_mod(LDAPUpdate):
         self.check_namelength(ldap, **options)
         self.check_name(entry_attrs)
 
+        check_principal_namespace(
+            self.api, entry_attrs, ldap=ldap, dn=dn,
+            rename=options.get('rename'),
+        )
+
         self.check_mail(entry_attrs)
 
         self.check_manager(entry_attrs, self.obj.active_container_dn)
@@ -913,6 +921,8 @@ class baseuser_add_principal(LDAPAddAttribute):
     attribute = 'krbprincipalname'
 
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
+        check_principal_namespace(self.api, entry_attrs, ldap=ldap, dn=dn)
+
         check_principal_realm_in_trust_namespace(self.api, *keys)
         ensure_krbcanonicalname_set(ldap, entry_attrs)
         return dn
