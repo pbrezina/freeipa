@@ -1976,6 +1976,9 @@ static krb5_error_code dbget_princ(krb5_context kcontext,
         * the realm if present. If no inner realm, our default realm
         * will be used instead (as it was before). */
         kerr = krb5_parse_name(kcontext, principal, &norm_princ);
+        krb5_free_unparsed_name(kcontext, principal);
+        principal = NULL;
+
         if (kerr != 0) {
             goto done;
         }
