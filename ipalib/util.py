@@ -1262,6 +1262,75 @@ def _collect_trust_namespaces(api_instance, add_local=False):
     return trust_suffix_namespace
 
 
+def _reserved_workload_principals(entry_attrs, realm):
+    pattern = re.compile(
+        r'BOT-[0-9]+-[a-zA-Z0-9]+@' + re.escape(realm),
+        re.IGNORECASE | re.ASCII,
+    )
+    reserved = {}
+
+    for attr in ('krbprincipalname', 'krbcanonicalname'):
+        values = entry_attrs.get(attr) or ()
+        if isinstance(values, (str, Principal)):
+            values = (values,)
+
+        for value in values:
+            principal = str(value)
+            if pattern.fullmatch(principal):
+                reserved[principal.casefold()] = attr
+
+    return reserved
+
+
+def check_principal_namespace(api_instance, entry_attrs, ldap=None, dn=None,
+                              rename=None):
+    """Reject newly introduced principal names reserved for workload identities.
+
+    The proposed attributes are not modified.
+
+    :param api_instance: API instance providing the local realm
+    :param entry_attrs: Proposed attributes, including principal names and an
+        updated user uid, if present
+    :param ldap: Backend used to read existing principal values on updates
+        containing reserved names
+    :param dn: DN of the existing entry, or None for creation
+    :param rename: Proposed login from --rename on updates; otherwise, use an
+        updated uid from entry_attrs
+    :raises: ValidationError if a reserved principal is not already stored on
+        the entry
+    """
+    realm = api_instance.env.realm
+    reserved = _reserved_workload_principals(entry_attrs, realm)
+
+    # MODRDN generates a principal from the login; check it before renaming.
+    if dn is not None:
+        uid = rename or entry_attrs.get('uid')
+        if isinstance(uid, (list, tuple)):
+            uid = uid[0] if uid else None
+
+        if uid:
+            reserved.update(_reserved_workload_principals(
+                {'krbprincipalname': '%s@%s' % (uid, realm)}, realm,
+            ))
+
+    # Ordinary updates do not require a directory read.
+    if not reserved:
+        return
+
+    # Allow stored conflicts so accounts remain maintainable and removable.
+    existing = {}
+    if dn is not None:
+        old = ldap.get_entry(dn, ['krbprincipalname', 'krbcanonicalname'])
+        existing = _reserved_workload_principals(old, realm)
+
+    for principal, attr in reserved.items():
+        if principal not in existing:
+            raise errors.ValidationError(
+                name=attr,
+                error=_('principal name is reserved for workload identities'),
+            )
+
+
 def check_principal_realm_in_trust_namespace(api_instance, *suffixes,
                                              attr_name='krbprincipalname'):
     """

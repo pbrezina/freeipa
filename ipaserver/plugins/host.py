@@ -956,6 +956,8 @@ class host_mod(LDAPUpdate):
 
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
         assert isinstance(dn, DN)
+        util.check_principal_namespace(self.api, entry_attrs, ldap=ldap, dn=dn)
+
         fqdn = resolve_fqdn(keys[-1])
         # Allow an existing OTP to be reset but don't allow a OTP to be
         # added to an enrolled host.
@@ -1474,6 +1476,8 @@ class host_add_principal(LDAPAddAttribute):
     attribute = 'krbprincipalname'
 
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
+        util.check_principal_namespace(self.api, entry_attrs, ldap=ldap, dn=dn)
+
         util.check_principal_realm_in_trust_namespace(self.api, *keys)
         util.ensure_krbcanonicalname_set(ldap, entry_attrs)
         return dn
