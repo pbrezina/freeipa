@@ -86,6 +86,7 @@ done:
 static bool ipadb_match_member(char *princ, LDAPDerefRes *dres)
 {
     LDAPDerefVal *dval;
+    size_t princ_len = strlen(princ);
     int i;
 
     for (dval = dres->attrVals; dval; dval = dval->next) {
@@ -96,7 +97,8 @@ static bool ipadb_match_member(char *princ, LDAPDerefRes *dres)
         for (i = 0; dval->vals[i].bv_val != NULL; i++) {
             /* FIXME: use utf8 aware comparison ? */
             /* FIXME: support wildcards ? */
-            if (strncasecmp(princ, dval->vals[i].bv_val,
+            if (princ_len == dval->vals[i].bv_len &&
+                strncasecmp(princ, dval->vals[i].bv_val,
                                     dval->vals[i].bv_len) == 0) {
                 return true;
             }
