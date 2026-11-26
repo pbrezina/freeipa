@@ -1,0 +1,491 @@
+/*
+    Authors:
+        Pavel Březina <pbrezina@redhat.com>
+
+    Copyright (C) 2026 Red Hat
+
+    Shared mocks and utilities for S4U X.509 unit tests.
+
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "ipa_kdb_s4u_x509_tests.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <arpa/inet.h>
+#include <openssl/sha.h>
+#include <openssl/x509v3.h>
+
+/* ------------------------------------------------------------------ *
+ * Stubs for external IPA-KDB functions used by ipa_kdb_s4u_x509.c      *
+ * ------------------------------------------------------------------ */
+
+/* Fake context used across tests */
+struct ipadb_context g_fake_ctx = {
+    .magic = IPA_CONTEXT_MAGIC,
+};
+
+int krb5_klog_syslog(int l, const char *format, ...)
+{
+    va_list ap;
+    char *s = NULL;
+    int ret;
+
+    va_start(ap, format);
+    ret = vasprintf(&s, format, ap);
+    va_end(ap);
+
+    if (ret >= 0) {
+        fprintf(stderr, "%s\n", s);
+        free(s);
+    }
+
+    return 0;
+}
+
+struct ipadb_context *ipadb_get_context(krb5_context kcontext)
+{
+    return (struct ipadb_context *)mock();
+}
+
+krb5_error_code ipadb_get_principal(krb5_context kcontext,
+                                    krb5_const_principal search_for,
+                                    unsigned int flags,
+                                    krb5_db_entry **entry)
+{
+    krb5_db_entry *e = (krb5_db_entry *)mock();
+
+    if (!e) {
+        *entry = NULL;
+        return KRB5_KDB_NOENTRY;
+    }
+
+    *entry = e;
+
+    return 0;
+}
+
+void ipadb_free_principal(krb5_context kcontext, krb5_db_entry *entry)
+{
+    /* In tests the entries are stack/heap allocated and freed by the test. */
+}
+
+krb5_error_code ipadb_simple_search(struct ipadb_context *ipactx,
+                                    char *basedn, int scope,
+                                    char *filter, char **attrs,
+                                    LDAPMessage **res)
+{
+    *res = (LDAPMessage *)mock();
+
+    return (krb5_error_code)(uintptr_t)mock();
+}
+
+/*
+ * krb5_dbe_decrypt_key_data: return a fresh copy of the keyblock supplied
+ * via will_return().  The copy is malloc'd so krb5_free_keyblock_contents()
+ * can free it normally.
+ */
+krb5_error_code
+krb5_dbe_decrypt_key_data(krb5_context context,
+                          const krb5_keyblock *mkey,
+                          const krb5_key_data *key_data,
+                          krb5_keyblock *dbkey,
+                          krb5_keysalt *keysalt)
+{
+    const krb5_keyblock *src = (const krb5_keyblock *)mock();
+
+    if (!src) {
+        return KRB5KDC_ERR_PREAUTH_FAILED;
+    }
+
+    dbkey->magic    = KV5M_KEYBLOCK;
+    dbkey->enctype  = src->enctype;
+    dbkey->length   = src->length;
+    dbkey->contents = malloc(src->length);
+    if (!dbkey->contents) {
+        return ENOMEM;
+    }
+
+    memcpy(dbkey->contents, src->contents, src->length);
+
+    return 0;
+}
+
+/* LDAP stubs used by verify_host_key_registered() */
+
+LDAPMessage *ldap_first_entry(LDAP *ld, LDAPMessage *chain)
+{
+    return (LDAPMessage *)mock();
+}
+
+struct berval **ldap_get_values_len(LDAP *ld, LDAPMessage *entry,
+                                    const char *attr)
+{
+    return (struct berval **)mock();
+}
+
+/* Test berval arrays are stack-allocated in the test — nothing to free. */
+void ldap_value_free_len(struct berval **vals)
+{
+}
+
+int ldap_msgfree(LDAPMessage *msg)
+{
+    return 0;
+}
+
+/*
+ * Stubs for cross-realm trust helpers (defined in ipa_kdb_mspac*.c).
+ * In unit tests we never exercise the referral path, so these simply
+ * return KRB5_KDB_NOENTRY (no trusted realm found) and do nothing.
+ */
+krb5_error_code ipadb_reinit_mspac(struct ipadb_context *ipactx,
+                                   bool force_reinit,
+                                   const char **stmsg)
+{
+    return KRB5_KDB_NOENTRY;
+}
+
+krb5_error_code ipadb_is_princ_from_trusted_realm(krb5_context kcontext,
+                                                  const char *test_realm,
+                                                  size_t size,
+                                                  char **trusted_realm)
+{
+    return KRB5_KDB_NOENTRY;
+}
+
+/* ------------------------------------------------------------------ *
+ * DER building helpers                                               *
+ *                                                                     *
+ * Construct raw DER bytes to exercise parse error paths without       *
+ * relying on the production i2d_* functions to create the input.       *
+ * ------------------------------------------------------------------ */
+
+static int tder_write_length(unsigned char *out, size_t len)
+{
+    if (len < 128) {
+        out[0] = (unsigned char)len;
+        return 1;
+    } else if (len < 256) {
+        out[0] = 0x81;
+        out[1] = (unsigned char)len;
+        return 2;
+    } else {
+        out[0] = 0x82;
+        out[1] = (unsigned char)(len >> 8);
+        out[2] = (unsigned char)(len & 0xFF);
+        return 3;
+    }
+}
+
+size_t tder_wrap(unsigned char *out, int tag,
+                 const unsigned char *content, size_t clen)
+{
+    out[0] = (unsigned char)tag;
+
+    int ll = tder_write_length(out + 1, clen);
+
+    memcpy(out + 1 + ll, content, clen);
+
+    return (size_t)(1 + ll + clen);
+}
+
+size_t tder_sequence(unsigned char *out,
+                     const unsigned char *content, size_t clen)
+{
+    return tder_wrap(out, 0x30, content, clen);
+}
+
+size_t tder_integer(unsigned char *out, long val)
+{
+    unsigned char tmp[sizeof(long) + 1];
+    size_t n = 0;
+
+    if (val == 0) {
+        tmp[0] = 0;
+        n = 1;
+    } else {
+        long v = val;
+
+        while (v > 0) {
+            tmp[n++] = (unsigned char)(v & 0xFF);
+            v >>= 8;
+        }
+
+        /* reverse bytes to big-endian */
+        for (size_t i = 0; i < n / 2; i++) {
+            unsigned char t = tmp[i];
+
+            tmp[i] = tmp[n - 1 - i];
+            tmp[n - 1 - i] = t;
+        }
+
+        /* prepend 0x00 if the high bit is set (avoid sign misinterpretation) */
+        if (tmp[0] & 0x80) {
+            memmove(tmp + 1, tmp, n);
+            tmp[0] = 0;
+            n++;
+        }
+    }
+
+    return tder_wrap(out, 0x02, tmp, n);
+}
+
+size_t tder_utf8string(unsigned char *out, const char *str)
+{
+    return tder_wrap(out, 0x0C,
+                     (const unsigned char *)str, strlen(str));
+}
+
+size_t tder_octet_string(unsigned char *out,
+                         const unsigned char *data, size_t dlen)
+{
+    return tder_wrap(out, 0x04, data, dlen);
+}
+
+/* [N] EXPLICIT CONSTRUCTED */
+size_t tder_explicit(unsigned char *out, int tag_num,
+                     const unsigned char *content, size_t clen)
+{
+    return tder_wrap(out, 0xA0 | tag_num, content, clen);
+}
+
+/*
+ * Build the DER value bytes for id-ce-kerberosServiceIssuerBinding.
+ * Returns the number of bytes written into out[].
+ * out must be at least 4096 bytes.
+ *
+ * sigAlg is always id-Ed25519 (OID 1.3.101.112).
+ */
+size_t build_issuer_binding_der(unsigned char *out,
+                                long version,
+                                const char *service_type,
+                                const char *principal,
+                                long enctype, long kvno,
+                                const unsigned char *spki_der,
+                                size_t spki_len,
+                                const unsigned char *binding,
+                                size_t binding_len)
+{
+    unsigned char body[4096];
+    size_t blen = 0;
+
+    /* version INTEGER */
+    blen += tder_integer(body + blen, version);
+    /* serviceType UTF8String */
+    blen += tder_utf8string(body + blen, service_type);
+    /* principal UTF8String */
+    blen += tder_utf8string(body + blen, principal);
+    /* enctype INTEGER */
+    blen += tder_integer(body + blen, enctype);
+    /* kvno INTEGER */
+    blen += tder_integer(body + blen, kvno);
+    /* sigAlg: SEQUENCE { OID id-Ed25519 }; OID bytes: 06 03 2B 65 70 */
+    {
+        unsigned char oid_tlv[] = { 0x06, 0x03, 0x2B, 0x65, 0x70 };
+
+        blen += tder_sequence(body + blen, oid_tlv, sizeof(oid_tlv));
+    }
+    /* serviceKey SubjectPublicKeyInfo (raw SPKI DER) */
+    memcpy(body + blen, spki_der, spki_len);
+    blen += spki_len;
+    /* binding OCTET STRING */
+    blen += tder_octet_string(body + blen, binding, binding_len);
+
+    return tder_sequence(out, body, blen);
+}
+
+int set_cert_name(X509 *cert, bool issuer, const char *value)
+{
+    X509_NAME *name = X509_NAME_new();
+    int nid = issuer ? NID_commonName : NID_name;
+    int ok = 0;
+
+    if (name && X509_NAME_add_entry_by_NID(name, nid, MBSTRING_UTF8,
+                                           (const unsigned char *)value,
+                                           -1, -1, 0)) {
+        ok = issuer ? X509_set_issuer_name(cert, name)
+                    : X509_set_subject_name(cert, name);
+    }
+
+    X509_NAME_free(name);
+
+    return ok;
+}
+
+void add_pkinit_san(X509 *cert, const char *realm,
+                    const krb5_data *components, size_t count)
+{
+    unsigned char fields[256], principal[128], names[96], seq[256];
+    size_t len, plen, nlen = 0;
+    size_t realm_len = strlen(realm);
+
+    if (realm_len > 64) {
+        fail_msg("Test realm is too long");
+        return;
+    }
+
+    len = tder_wrap(seq, V_ASN1_GENERALSTRING, (const unsigned char *)realm,
+                    realm_len);
+    len = tder_explicit(fields, 0, seq, len);
+    plen = tder_integer(seq, KRB5_NT_PRINCIPAL);
+    plen = tder_explicit(principal, 0, seq, plen);
+    for (size_t i = 0; i < count; i++) {
+        assert_true(components[i].length + 4 <= sizeof(names) - nlen);
+        nlen += tder_wrap(names + nlen, V_ASN1_GENERALSTRING,
+                          (const unsigned char *)components[i].data,
+                          components[i].length);
+    }
+    nlen = tder_sequence(seq, names, nlen);
+    plen += tder_explicit(principal + plen, 1, seq, nlen);
+    plen = tder_sequence(seq, principal, plen);
+    len += tder_explicit(fields + len, 1, seq, plen);
+    len = tder_sequence(seq, fields, len);
+
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_PKINIT_SAN, 1);
+    ASN1_TYPE *value = ASN1_TYPE_new();
+    ASN1_STRING *der = ASN1_STRING_type_new(V_ASN1_SEQUENCE);
+    GENERAL_NAME *name = GENERAL_NAME_new();
+    GENERAL_NAMES *sans = sk_GENERAL_NAME_new_null();
+
+    assert_non_null(oid);
+    assert_non_null(value);
+    assert_non_null(der);
+    assert_non_null(name);
+    assert_non_null(sans);
+
+    assert_int_equal(ASN1_STRING_set(der, seq, (int)len), 1);
+    ASN1_TYPE_set(value, V_ASN1_SEQUENCE, der);
+    assert_int_equal(GENERAL_NAME_set0_othername(name, oid, value), 1);
+    assert_int_equal(sk_GENERAL_NAME_push(sans, name), 1);
+    assert_int_equal(X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 1,
+                                       X509V3_ADD_DEFAULT), 1);
+
+    GENERAL_NAMES_free(sans);
+}
+
+/*
+ * Mirror verify_binding_signature()'s digest construction and return a
+ * signature suitable for passing to the production verifier.
+ */
+ASN1_OCTET_STRING *sign_binding(EVP_PKEY *privkey,
+                                X509_PUBKEY *spki,
+                                const char *binding_label,
+                                const char *principal,
+                                uint32_t kvno)
+{
+    unsigned char  digest[SHA256_DIGEST_LENGTH];
+    unsigned int   digest_len = SHA256_DIGEST_LENGTH;
+    uint32_t       kvno_be = htonl(kvno);
+    unsigned char *spki_der = NULL;
+    int            spki_len;
+    ASN1_OCTET_STRING *result = NULL;
+
+    /* Re-encode SPKI the same way verify_binding_signature() does */
+    spki_len = i2d_X509_PUBKEY(spki, &spki_der);
+    if (spki_len <= 0) {
+        return NULL;
+    }
+
+    /* Build the binding digest */
+    EVP_MD_CTX *sha_ctx = EVP_MD_CTX_new();
+
+    if (!sha_ctx) {
+        goto out;
+    }
+
+    if (EVP_DigestInit_ex(sha_ctx, EVP_sha256(), NULL) <= 0 ||
+        EVP_DigestUpdate(sha_ctx, spki_der, (size_t)spki_len) <= 0 ||
+        EVP_DigestUpdate(sha_ctx, binding_label,
+                         strlen(binding_label)) <= 0 ||
+        EVP_DigestUpdate(sha_ctx, principal, strlen(principal)) <= 0 ||
+        EVP_DigestUpdate(sha_ctx, &kvno_be, 4) <= 0 ||
+        EVP_DigestFinal_ex(sha_ctx, digest, &digest_len) <= 0) {
+        EVP_MD_CTX_free(sha_ctx);
+        goto out;
+    }
+
+    EVP_MD_CTX_free(sha_ctx);
+
+    /* Sign the digest */
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+
+    if (!mdctx) {
+        goto out;
+    }
+
+    int key_id = EVP_PKEY_base_id(privkey);
+    const EVP_MD *md = (key_id == EVP_PKEY_ED25519) ? NULL : EVP_sha256();
+
+    if (EVP_DigestSignInit(mdctx, NULL, md, NULL, privkey) <= 0) {
+        EVP_MD_CTX_free(mdctx);
+        goto out;
+    }
+
+    size_t sig_len = (size_t)EVP_PKEY_size(privkey);
+    unsigned char *sig = malloc(sig_len);
+
+    if (sig && EVP_DigestSign(mdctx, sig, &sig_len,
+                              digest, SHA256_DIGEST_LENGTH) > 0) {
+        result = ASN1_OCTET_STRING_new();
+        if (result) {
+            ASN1_OCTET_STRING_set(result, sig, (int)sig_len);
+        }
+    }
+
+    free(sig);
+    EVP_MD_CTX_free(mdctx);
+
+out:
+    OPENSSL_free(spki_der);
+
+    return result;
+}
+
+/*
+ * Add a custom X.509 extension with a raw DER-encoded value.
+ * Mirrors add_raw_extension() in gss-s4u-x509.c exactly.
+ */
+int
+add_raw_extension(X509 *cert, const char *oid_str, int critical,
+                  const unsigned char *der, int der_len)
+{
+    ASN1_OBJECT       *obj = OBJ_txt2obj(oid_str, 1);
+    ASN1_OCTET_STRING *val = ASN1_OCTET_STRING_new();
+    X509_EXTENSION    *ext = NULL;
+    int                ret = -1;
+
+    if (!obj || !val) {
+        goto done;
+    }
+    if (!ASN1_STRING_set(val, der, der_len)) {
+        goto done;
+    }
+
+    ext = X509_EXTENSION_create_by_OBJ(NULL, obj, critical, val);
+    if (!ext) {
+        goto done;
+    }
+    if (X509_add_ext(cert, ext, -1)) {
+        ret = 0;
+    }
+
+done:
+    ASN1_OBJECT_free(obj);
+    ASN1_OCTET_STRING_free(val);
+    X509_EXTENSION_free(ext);
+
+    return ret;
+}
