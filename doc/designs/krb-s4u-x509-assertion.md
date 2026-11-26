@@ -148,7 +148,7 @@ A full working CLI demonstrating the pipeline is in `doc/examples/s4u-x509/`.
 | Symbol | Description |
 |--------|-------------|
 | `KeytabEntry` | Dataclass: `principal`, `kvno`, `enctype`, `key` (raw bytes) |
-| `get_host_keytab_key(hostname, realm, keytab_path=None, fips_mode=False, service_type="host")` | Open keytab; select the highest-preference AES entry for `<service_type>/<hostname>@<realm>`; return `KeytabEntry`.  Pass `service_type="service"` (or any other Kerberos service name prefix) when the keytab holds a non-host principal. |
+| `get_principal_keytab_key(principal, keytab_path=None, fips_mode=False)` | Open keytab; select the highest-preference AES entry at the newest KVNO for the full escaped principal; return `KeytabEntry`. |
 | `build_attestation_cert(user, auth_method, session_id, host_pubkey, keytab_entry, *, realm=None, ...)` | SSH-specific pipeline.  Encodes `SshAuthnContext`, derives signing key with salt `"ssh-attestation-v1"`, and builds the certificate.  Other keyword args: `subject_pubkey`, `key_fingerprint`, `client_address`, `cert_lifetime`. |
 | `build_oidc_attestation_cert(user, issuer, access_token_hash, host_pubkey, keytab_entry, *, realm=None, ...)` | OIDC-specific pipeline.  Encodes `OidcAuthnContext` with `issuer`, `access_token_hash`, and optional RFC 8176 `amr` list.  Derives signing key with salt `"oidc-attestation-v1"`.  Other keyword args: `amr`, `client_id`, `client_address`, `cert_lifetime`. |
 | `build_service_attestation_cert(user, service_type, host_pubkey, keytab_entry, *, realm=None, ...)` | Generic pipeline for any service type.  Salt `"{service_type}-attestation-v1"` provides cryptographic domain separation.  Other keyword args: `subject_pubkey`, `authn_context_ext`, `cert_lifetime`. |
@@ -173,12 +173,11 @@ import os
 from cryptography.hazmat.primitives.serialization import load_ssh_public_key
 from ipapython.ssh import SSHPublicKey
 from ipalib.x509_attestation import (
-    get_host_keytab_key, build_attestation_cert, acquire_s4u_creds,
+    get_principal_keytab_key, build_attestation_cert, acquire_s4u_creds,
 )
 
 # 1. Select the best keytab entry for the host principal.
-keytab_entry = get_host_keytab_key(hostname="srv.example.com",
-                                   realm="EXAMPLE.COM")
+keytab_entry = get_principal_keytab_key("host/srv.example.com@EXAMPLE.COM")
 
 # 2. Load the SSH host public key (for the issuer binding).
 with open("/etc/ssh/ssh_host_ed25519_key.pub", "rb") as f:
@@ -214,13 +213,12 @@ s4u_creds = acquire_s4u_creds(cert_der, keytab_entry.principal)
 ```python
 import hashlib
 from ipalib.x509_attestation import (
-    get_host_keytab_key, build_oidc_attestation_cert, acquire_s4u_creds,
+    get_principal_keytab_key, build_oidc_attestation_cert, acquire_s4u_creds,
 )
 
 # 1. Select the best keytab entry (keytab holds the service principal key).
-keytab_entry = get_host_keytab_key(
-    hostname="broker.example.com",
-    realm="EXAMPLE.COM",
+keytab_entry = get_principal_keytab_key(
+    "oidc/broker.example.com@EXAMPLE.COM",
     keytab_path="/etc/oidc-broker/krb5.keytab",
 )
 
@@ -259,12 +257,11 @@ derived automatically.
 
 ```python
 from ipalib.x509_attestation import (
-    get_host_keytab_key, build_service_attestation_cert, acquire_s4u_creds,
+    get_principal_keytab_key, build_service_attestation_cert, acquire_s4u_creds,
 )
 
-keytab_entry = get_host_keytab_key(
-    hostname="pam-service.example.com",
-    realm="EXAMPLE.COM",
+keytab_entry = get_principal_keytab_key(
+    "service/pam-service.example.com@EXAMPLE.COM",
     keytab_path="/etc/pam-service/krb5.keytab",
 )
 

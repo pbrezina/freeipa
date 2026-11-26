@@ -40,7 +40,7 @@ from cryptography.hazmat.primitives.serialization import load_ssh_public_key
 from ipapython.ssh import SSHPublicKey
 
 from ipalib.x509_attestation import (
-    get_host_keytab_key,
+    get_principal_keytab_key,
     build_attestation_cert,
     acquire_s4u_creds,
     request_s4u_proxy,
@@ -124,9 +124,8 @@ def main() -> None:
 
     # --- Keytab entry -----------------------------------------------------
     try:
-        keytab_entry = get_host_keytab_key(
-            hostname=args.hostname,
-            realm=args.realm,
+        keytab_entry = get_principal_keytab_key(
+            f"host/{args.hostname}@{args.realm}",
             keytab_path=args.keytab,
         )
     except LookupError as e:

@@ -76,9 +76,7 @@ def test_newest_version(entries, reverse, old_enctype, new_enctype):
         (PRINCIPAL, 3, old_enctype), (PRINCIPAL, 4, new_enctype),
     ][::(-1 if reverse else 1)])
 
-    entry = keytab.get_host_keytab_key(
-        "app.example.com", "EXAMPLE.COM", service_type="mcp",
-    )
+    entry = keytab.get_principal_keytab_key(PRINCIPAL)
 
     assert (entry.kvno, entry.enctype, entry.key) == (
         4, new_enctype, b"\x04" * 32,
@@ -88,9 +86,7 @@ def test_newest_version(entries, reverse, old_enctype, new_enctype):
 def test_enctype_preference_within_version(entries):
     entries.extend([(PRINCIPAL, 4, 17), (PRINCIPAL, 4, 20)])
 
-    entry = keytab.get_host_keytab_key(
-        "app.example.com", "EXAMPLE.COM", service_type="mcp",
-    )
+    entry = keytab.get_principal_keytab_key(PRINCIPAL)
 
     assert (entry.kvno, entry.enctype) == (4, 20)
 
@@ -103,10 +99,7 @@ def test_no_obsolete_key_fallback(entries, reverse, enctype, fips):
     ][::(-1 if reverse else 1)])
 
     with pytest.raises(LookupError):
-        keytab.get_host_keytab_key(
-            "app.example.com", "EXAMPLE.COM",
-            service_type="mcp", fips_mode=fips,
-        )
+        keytab.get_principal_keytab_key(PRINCIPAL, fips_mode=fips)
 
 
 def test_unrelated_principal_version(entries):
@@ -115,21 +108,61 @@ def test_unrelated_principal_version(entries):
         (PRINCIPAL, 4, 18),
     ])
 
-    entry = keytab.get_host_keytab_key(
-        "app.example.com", "EXAMPLE.COM", service_type="mcp",
-    )
+    entry = keytab.get_principal_keytab_key(PRINCIPAL)
 
     assert (entry.principal, entry.kvno) == (PRINCIPAL, 4)
 
 
-def test_versions_are_per_principal(entries):
+@pytest.mark.parametrize("realm", ["EXAMPLE.COM", "OTHER.COM"])
+def test_exact_realm_match(entries, realm):
     other = "mcp/app.example.com@OTHER.COM"
     entries.extend([
         (PRINCIPAL, 20, 18), (other, 1, 20), (other, 2, 17),
     ])
 
-    entry = keytab.get_host_keytab_key(
-        "app.example.com", None, service_type="mcp",
+    principal = f"mcp/app.example.com@{realm}"
+    entry = keytab.get_principal_keytab_key(principal)
+
+    assert entry.principal == principal
+    assert entry.kvno == (20 if realm == "EXAMPLE.COM" else 2)
+
+
+@pytest.mark.parametrize("principal", [
+    "alice@EXAMPLE.COM",
+    "mcp/extra/app.example.com@EXAMPLE.COM",
+    r"mcp\@prod/app.example.com@EXAMPLE.COM",
+    r"mcp\/prod/app.example.com@EXAMPLE.COM",
+    r"mcp/app\@prod.example.com@EXAMPLE.COM",
+    r"mcp/app.example.com@EXAMPLE\@COM",
+    r"mcp\\prod/app.example.com@EXAMPLE.COM",
+])
+def test_principal_lookup(entries, principal):
+    entries.extend([
+        ("HTTP/app.example.com@EXAMPLE.COM", 99, 20),
+        (principal, 4, 18),
+    ])
+
+    entry = keytab.get_principal_keytab_key(principal)
+
+    assert entry.principal == principal
+    assert (entry.kvno, entry.enctype) == (4, 18)
+
+
+def test_missing_principal(entries):
+    entries.extend([
+        ("mcp/app.example.com@OTHER.COM", 4, 18),
+        ("HTTP/app.example.com@EXAMPLE.COM", 99, 20),
+    ])
+
+    with pytest.raises(LookupError, match=PRINCIPAL):
+        keytab.get_principal_keytab_key(PRINCIPAL)
+
+
+def test_returns_keytab_principal(entries):
+    entries.append((PRINCIPAL, 4, 18))
+
+    entry = keytab.get_principal_keytab_key(
+        r"\mcp/app.example.com@EXAMPLE.COM",
     )
 
-    assert (entry.principal, entry.kvno) == (PRINCIPAL, 20)
+    assert entry.principal == PRINCIPAL

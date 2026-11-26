@@ -28,31 +28,25 @@ _FIPS_REJECT: frozenset[int] = frozenset({17, 19})
 
 @dataclass
 class KeytabEntry:
-    principal: str      # "<service_type>/<hostname>@REALM"
+    principal: str      # escaped Kerberos principal from the keytab
     kvno: int
     enctype: int
     key: bytes          # raw key material — used as HKDF IKM
 
 
-def get_host_keytab_key(
-    hostname: str,
-    realm: str | None,
+def get_principal_keytab_key(
+    principal: str,
     keytab_path: str | None = None,
     fips_mode: bool = False,
-    service_type: str = "host",
 ) -> KeytabEntry:
     """
-    Open the keytab and return the best entry for
-    <service_type>/<hostname>@<realm>.
+    Open the keytab and return the best entry for the supplied principal.
 
-    If realm is None the keytab is scanned for any entry whose principal
-    starts with "<service_type>/<hostname>@" and the realm is taken from
-    the winning entry.  This is useful when the caller knows the hostname
-    but not the Kerberos realm of the service (e.g. when the user realm
-    differs from the service realm in an AD-trust scenario).
+    Pass the full escaped Kerberos principal name. Matching uses libkrb5
+    principal comparison; the returned principal is taken from the keytab.
 
     Selection rules:
-      - use the newest KVNO of each matching principal
+      - use the newest KVNO of the matching principal
       - enctype must be 17–20 (AES variants only)
       - in FIPS mode enctypes 17 and 19 (AES-128) are skipped
       - highest preference score wins; ties broken by first-seen
@@ -65,11 +59,9 @@ def get_host_keytab_key(
     keytab = krb5lib.krb5_keytab()
     want = krb5lib.krb5_principal()
 
-    candidates: dict[str, tuple[int, int, KeytabEntry | None]] = {}
-
-    # Prefix used for realm-agnostic matching when realm is None.
-    prefix = (f"{service_type}/{hostname}@".encode()
-              if realm is None else None)
+    version = -1
+    best_pref = 0
+    selected: KeytabEntry | None = None
 
     try:
         krb5lib.krb5_init_context(ctypes.byref(context))
@@ -80,9 +72,9 @@ def get_host_keytab_key(
         else:
             krb5lib.krb5_kt_default(context, ctypes.byref(keytab))
 
-        if realm is not None:
-            want_name = f"{service_type}/{hostname}@{realm}".encode()
-            krb5lib.krb5_parse_name(context, want_name, ctypes.byref(want))
+        krb5lib.krb5_parse_name(
+            context, principal.encode(), ctypes.byref(want),
+        )
 
         cursor = krb5lib.krb5_kt_cursor()
         krb5lib.krb5_kt_start_seq_get(context, keytab, ctypes.byref(cursor))
@@ -98,36 +90,18 @@ def get_host_keytab_key(
                     raise krb5lib.KRB5Error(rc, 'krb5_kt_next_entry', ())
 
                 try:
-                    if realm is not None:
-                        if krb5lib.krb5_principal_compare(
-                                context, want, entry.principal) != 1:
-                            continue
-
-                    name_ptr = ctypes.c_char_p()
-                    try:
-                        krb5lib.krb5_unparse_name(
-                            context, entry.principal, ctypes.byref(name_ptr))
-                        name = name_ptr.value
-
-                        if not name or (prefix and not name.startswith(prefix)):
-                            continue
-
-                        principal = name.decode()
-                    finally:
-                        if name_ptr.value is not None:
-                            krb5lib.krb5_free_unparsed_name(context, name_ptr)
-
-                    version, best_pref, _ = candidates.get(
-                        principal, (-1, 0, None),
-                    )
+                    if krb5lib.krb5_principal_compare(
+                            context, want, entry.principal) != 1:
+                        continue
 
                     if entry.vno < version:
                         continue
 
                     if entry.vno > version:
                         # A newer version invalidates even a stronger old key.
+                        version = entry.vno
                         best_pref = 0
-                        candidates[principal] = (entry.vno, 0, None)
+                        selected = None
 
                     enctype = entry.key.enctype
                     pref = _ENCTYPE_PREF.get(enctype, 0)
@@ -135,13 +109,24 @@ def get_host_keytab_key(
                         continue
 
                     if pref > best_pref:
-                        candidates[principal] = (
-                            entry.vno, pref,
-                            KeytabEntry(
-                                principal, entry.vno, enctype,
-                                bytes(entry.key.contents[:entry.key.length]),
-                            ),
+                        name_ptr = ctypes.c_char_p()
+                        try:
+                            krb5lib.krb5_unparse_name(
+                                context, entry.principal,
+                                ctypes.byref(name_ptr),
+                            )
+                            entry_principal = name_ptr.value.decode()
+                        finally:
+                            if name_ptr.value is not None:
+                                krb5lib.krb5_free_unparsed_name(
+                                    context, name_ptr,
+                                )
+
+                        selected = KeytabEntry(
+                            entry_principal, entry.vno, enctype,
+                            bytes(entry.key.contents[:entry.key.length]),
                         )
+                        best_pref = pref
                 finally:
                     krb5lib.krb5_free_keytab_entry_contents(
                         context, ctypes.byref(entry)
@@ -157,21 +142,10 @@ def get_host_keytab_key(
         if context:
             krb5lib.krb5_free_context(context)
 
-    selected = max(
-        (candidate for candidate in candidates.values()
-         if candidate[2] is not None),
-        key=lambda candidate: candidate[1],
-        default=None,
-    )
-
     if selected is None:
-        if realm is not None:
-            desc = f"{service_type}/{hostname}@{realm}"
-        else:
-            desc = f"{service_type}/{hostname}@*"
-        msg = f"No suitable keytab entry for {desc}"
+        msg = f"No suitable keytab entry for {principal}"
         if fips_mode:
             msg += " in FIPS mode (AES-128 enctypes 17 and 19 are rejected)"
         raise LookupError(msg)
 
-    return selected[2]
+    return selected

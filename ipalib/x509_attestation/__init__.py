@@ -22,8 +22,8 @@ keytab uses this package to:
 
 Public API
 ----------
-  KeytabEntry                  dataclass returned by get_host_keytab_key()
-  get_host_keytab_key()        open host keytab, select best AES entry
+  KeytabEntry                  dataclass returned by the keytab lookup
+  get_principal_keytab_key()   select best AES entry for a full principal
   build_attestation_cert()     SSH-specific attestation cert
   build_oidc_attestation_cert()
                                OIDC-specific attestation cert
@@ -40,7 +40,7 @@ Internal submodules (importable for advanced use):
   .gss      GSSAPI S4U2Self / S4U2Proxy
 """
 
-from .keytab import KeytabEntry, get_host_keytab_key
+from .keytab import KeytabEntry, get_principal_keytab_key
 from .cert import (
     build_attestation_cert,
     build_oidc_attestation_cert,
@@ -50,7 +50,7 @@ from .gss import acquire_s4u_creds, request_s4u_proxy
 
 __all__ = [
     "KeytabEntry",
-    "get_host_keytab_key",
+    "get_principal_keytab_key",
     "build_attestation_cert",
     "build_oidc_attestation_cert",
     "build_service_attestation_cert",
