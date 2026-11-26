@@ -352,6 +352,18 @@ krb5_cc_default.argtypes = (krb5_context, ctypes.POINTER(krb5_ccache), )
 krb5_cc_default.restype = krb5_error_code
 krb5_cc_default.errcheck = krb5_errcheck
 
+krb5_cc_resolve = LIBKRB5.krb5_cc_resolve
+krb5_cc_resolve.argtypes = (
+    krb5_context, ctypes.c_char_p, ctypes.POINTER(krb5_ccache)
+)
+krb5_cc_resolve.restype = krb5_error_code
+krb5_cc_resolve.errcheck = krb5_errcheck
+
+krb5_cc_destroy = LIBKRB5.krb5_cc_destroy
+krb5_cc_destroy.argtypes = (krb5_context, krb5_ccache)
+krb5_cc_destroy.restype = krb5_error_code
+krb5_cc_destroy.errcheck = krb5_errcheck
+
 krb5_cc_close = LIBKRB5.krb5_cc_close
 krb5_cc_close.argtypes = (krb5_context, krb5_ccache, )
 krb5_cc_close.restype = krb5_error_code
