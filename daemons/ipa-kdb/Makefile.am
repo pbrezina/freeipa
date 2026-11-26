@@ -60,7 +60,7 @@ ipadb_la_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipadb_la_SOURCES += ipa_kdb_s4u_x509.c
+ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_s4u_x509.h
 endif
 
 ipadb_la_LDFLAGS = 		\
@@ -142,10 +142,11 @@ ipa_kdb_tests_LDADD =          \
        $(NULL)
 
 # Dedicated unit test binary for S4U X.509 attestation code.
-# It includes ipa_kdb_s4u_x509.c directly (via #include) to access static
-# functions, so it does NOT list ipa_kdb_s4u_x509.c here as a source.
+# Link the production implementation as a separate translation unit.
 ipa_kdb_s4u_x509_tests_SOURCES = \
 	tests/ipa_kdb_s4u_x509_tests.c \
+	ipa_kdb_s4u_x509.c	\
+	ipa_kdb_s4u_x509.h	\
 	$(NULL)
 ipa_kdb_s4u_x509_tests_CPPFLAGS = $(AM_CPPFLAGS)
 ipa_kdb_s4u_x509_tests_CFLAGS = $(CMOCKA_CFLAGS)
