@@ -145,6 +145,9 @@ ipa_kdb_tests_LDADD =          \
 # Link the production implementation as a separate translation unit.
 ipa_kdb_s4u_x509_tests_SOURCES = \
 	tests/ipa_kdb_s4u_x509_tests.c \
+	tests/ipa_kdb_s4u_x509_ssh_tests.c \
+	tests/ipa_kdb_s4u_x509_common.c \
+	tests/ipa_kdb_s4u_x509_tests.h \
 	ipa_kdb_s4u_x509.c	\
 	ipa_kdb_s4u_x509.h	\
 	$(NULL)
