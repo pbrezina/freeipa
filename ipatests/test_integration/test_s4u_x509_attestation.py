@@ -103,30 +103,30 @@ _INDICATORS_HELPER = textwrap.dedent("""\
 # S4U2Self via gssapi, and prints the impersonated principal name followed
 # by sorted "indicators:" and "lifetime:" lines for per-test assertion.
 #
-# argv: username realm hostname keytab_path attest_key_path
+# argv: username realm hostname service_principal keytab_path attest_key_path
 _S4U_OIDC_SCRIPT = textwrap.dedent("""\
     #!/usr/bin/python3
     import hashlib
     import sys
     from cryptography.hazmat.primitives import serialization
     from ipalib.x509_attestation import (
-        get_host_keytab_key,
+        get_principal_keytab_key,
         build_oidc_attestation_cert,
         acquire_s4u_creds,
     )
 
-    username, realm, hostname, keytab_path, attest_key_path = sys.argv[1:6]
+    username, realm, hostname, service_principal = sys.argv[1:5]
+    keytab_path, attest_key_path = sys.argv[5:7]
 
     with open(attest_key_path, 'rb') as f:
         attest_key = serialization.load_pem_private_key(
             f.read(), password=None)
     host_pubkey = attest_key.public_key()
 
-    # realm=None: scan the keytab for any service/hostname@* entry so that
-    # the service realm (IPA) is taken from the keytab rather than from
-    # the user realm (which may be an AD realm in trust scenarios).
-    keytab_entry = get_host_keytab_key(
-        hostname, None, keytab_path=keytab_path, service_type='service')
+    # The supplied service principal is in the IPA realm, even when the
+    # user belongs to a trusted AD realm.
+    keytab_entry = get_principal_keytab_key(
+        service_principal, keytab_path=keytab_path)
 
     # Simulate an OIDC token exchange: the real caller would use the actual
     # access token issued by the IdP.  For testing purposes a fixed dummy
@@ -286,6 +286,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
             username,
             realm,
             self.master.hostname,
+            f'service/{self.master.hostname}@{self.master.domain.realm}',
             self.keytab_path,
             self.attest_key_path,
         ])
@@ -384,7 +385,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                 load_ssh_public_key,
             )
             from ipalib.x509_attestation import (
-                get_host_keytab_key,
+                get_principal_keytab_key,
                 build_attestation_cert,
                 acquire_s4u_creds,
             )
@@ -392,7 +393,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
             with open('/etc/ssh/ssh_host_ecdsa_key.pub', 'rb') as f:
                 host_pubkey = load_ssh_public_key(f.read())
 
-            keytab_entry = get_host_keytab_key({hostname!r}, {ipa_realm!r})
+            keytab_entry = get_principal_keytab_key({_svc!r})
             cert_der = build_attestation_cert(
                 user={username!r},
                 realm={user_realm!r},
@@ -421,18 +422,19 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
 
         Uses the registered EC attestation key (attest_key_path) as
         host_pubkey and the service keytab (keytab_path).  The service
-        principal is read from the keytab.  service_type='pam' must be
+        principal is in the IPA realm.  service_type='pam' must be
         registered in ipaKrbServiceAttestationType on the service LDAP entry
         (done in install() via --type pam).
         """
         hostname = self.master.hostname
+        service_principal = f'service/{hostname}@{self.master.domain.realm}'
         keytab_path = self.keytab_path
         attest_key_path = self.attest_key_path
 
         script = textwrap.dedent(f"""\
             from cryptography.hazmat.primitives import serialization
             from ipalib.x509_attestation import (
-                get_host_keytab_key,
+                get_principal_keytab_key,
                 build_service_attestation_cert,
                 acquire_s4u_creds,
             )
@@ -442,10 +444,9 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                     f.read(), password=None)
             host_pubkey = attest_key.public_key()
 
-            keytab_entry = get_host_keytab_key(
-                {hostname!r}, None,
+            keytab_entry = get_principal_keytab_key(
+                {service_principal!r},
                 keytab_path={keytab_path!r},
-                service_type='service',
             )
             cert_der = build_service_attestation_cert(
                 user={username!r},
@@ -790,17 +791,16 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
             from cryptography.hazmat.primitives.asymmetric import ec
             from cryptography.hazmat.primitives import serialization
             from ipalib.x509_attestation import (
-                get_host_keytab_key,
+                get_principal_keytab_key,
                 build_oidc_attestation_cert,
                 acquire_s4u_creds,
             )
             import gssapi
 
             wrong_key = ec.generate_private_key(ec.SECP256R1()).public_key()
-            keytab_entry = get_host_keytab_key(
-                {hostname!r}, {realm!r},
+            keytab_entry = get_principal_keytab_key(
+                '{service_name}@{realm}',
                 keytab_path={keytab_path!r},
-                service_type='service',
             )
             dummy_token = '{ipa_test_user}@{realm}:test_oidc_token'.encode()
             cert_der = build_oidc_attestation_cert(

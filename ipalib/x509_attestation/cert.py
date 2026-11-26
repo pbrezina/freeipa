@@ -64,7 +64,7 @@ def _build_cert_core(
                        Used as HKDF salt prefix and stored in the
                        id-ce-kerberosServiceIssuerBinding extension.
     host_pubkey:       Service host public key (cryptography public key).
-    keytab_entry:      Best keytab entry from get_host_keytab_key().
+    keytab_entry:      Best keytab entry from get_principal_keytab_key().
     subject_pubkey:    Subject public key; None generates an ephemeral key.
     authn_context_ext: Optional (OID_string, DER_bytes) tuple for a
                        service-specific authentication context extension.
@@ -249,7 +249,7 @@ def build_attestation_cert(
     auth_method:     "publickey", "password", or "keyboard-interactive".
     session_id:      SSH session ID bytes (random 32 bytes for non-SSH use).
     host_pubkey:     SSH host public key as a cryptography public key object.
-    keytab_entry:    Best keytab entry from get_host_keytab_key().
+    keytab_entry:    Best keytab entry from get_principal_keytab_key().
     subject_pubkey:  User's public key for publickey auth; None → ephemeral.
     key_fingerprint: "SHA256:…" key fingerprint string, or None.
     client_address:  "ip:port" string, or None.
@@ -302,7 +302,7 @@ def build_oidc_attestation_cert(
     issuer:             OIDC issuer URL (e.g. "https://idp.example.com").
     access_token_hash:  SHA-256 digest of the OIDC access token (32 bytes).
     host_pubkey:        Service host public key (cryptography public key).
-    keytab_entry:       Best keytab entry from get_host_keytab_key().
+    keytab_entry:       Best keytab entry from get_principal_keytab_key().
     amr:                List of RFC 8176 authentication method references
                         (e.g. ["mfa", "otp"]), or None to omit.
     client_id:          OAuth 2.0 client ID string, or None to omit.
@@ -360,7 +360,7 @@ def build_service_attestation_cert(
                        Determines the HKDF salt, binding label, and the
                        serviceType field in the issuer binding extension.
     host_pubkey:       Service host public key (cryptography public key).
-    keytab_entry:      Best keytab entry from get_host_keytab_key().
+    keytab_entry:      Best keytab entry from get_principal_keytab_key().
     subject_pubkey:    Subject public key; None generates an ephemeral key.
     authn_context_ext: Optional (OID_string, DER_bytes) for a
                        service-specific authentication context extension.
