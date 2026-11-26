@@ -47,66 +47,7 @@
 #include <openssl/param_build.h>
 
 #include "ipa_kdb.h"
-
-/*
- * OID strings for the custom X.509 extensions.
- * Placed under the IPA Kerberos certificate extensions sub-arc.
- */
-#define OID_KERBEROS_SERVICE_ISSUER_BINDING "2.16.840.1.113730.3.8.15.3.1"
-#define OID_SSH_AUTHN_CONTEXT               "2.16.840.1.113730.3.8.15.3.2"
-#define OID_OIDC_AUTHN_CONTEXT              "2.16.840.1.113730.3.8.15.3.3"
-
-
-/* ------------------------------------------------------------------ *
- * ASN.1 type definitions for the custom X.509 extensions.
- *
- * id-ce-kerberosServiceIssuerBinding:
- *   SEQUENCE {
- *     version     INTEGER (0),
- *     serviceType UTF8String,        -- "ssh", "oidc", "pam", ...
- *     principal   UTF8String,
- *     enctype     INTEGER,
- *     kvno        INTEGER,
- *     sigAlg      AlgorithmIdentifier,
- *     serviceKey  SubjectPublicKeyInfo,
- *     binding     OCTET STRING
- *   }
- *
- * id-ce-sshAuthnContext (OID ...3.2):
- *   SEQUENCE {
- *     version         INTEGER (0),
- *     authMethod      UTF8String,
- *     sessionId       OCTET STRING,
- *     keyFingerprint  [0] EXPLICIT UTF8String OPTIONAL,
- *     clientAddress   [1] EXPLICIT UTF8String OPTIONAL
- *   }
- *
- * id-ce-oidcAuthnContext (OID ...3.3):
- *   SEQUENCE {
- *     version         INTEGER (0),
- *     issuer          UTF8String,
- *     clientId        UTF8String OPTIONAL,
- *     accessTokenHash OCTET STRING,
- *     amrValues       SEQUENCE OF UTF8String OPTIONAL,
- *     clientAddress   [0] EXPLICIT UTF8String OPTIONAL
- *   }
- *   clientId (0x0C) and accessTokenHash (0x04) carry distinct tags so the
- *   optional clientId is unambiguous to decoders.  amrValues is decoded as
- *   STACK_OF(ASN1_UTF8STRING) via ASN1_SEQUENCE_OF_OPT.
- * ------------------------------------------------------------------ */
-
-typedef struct kerberos_service_issuer_binding_st {
-    ASN1_INTEGER      *version;
-    ASN1_UTF8STRING   *service_type;   /* "ssh", "oidc", "pam", ... */
-    ASN1_UTF8STRING   *principal;
-    ASN1_INTEGER      *enctype;
-    ASN1_INTEGER      *kvno;
-    X509_ALGOR        *sig_alg;
-    X509_PUBKEY       *service_key;
-    ASN1_OCTET_STRING *binding;
-} KERBEROS_SERVICE_ISSUER_BINDING;
-
-DECLARE_ASN1_FUNCTIONS(KERBEROS_SERVICE_ISSUER_BINDING)
+#include "ipa_kdb_s4u_x509.h"
 
 ASN1_SEQUENCE(KERBEROS_SERVICE_ISSUER_BINDING) = {
     ASN1_SIMPLE(KERBEROS_SERVICE_ISSUER_BINDING, version,      ASN1_INTEGER),
@@ -121,16 +62,6 @@ ASN1_SEQUENCE(KERBEROS_SERVICE_ISSUER_BINDING) = {
 
 IMPLEMENT_ASN1_FUNCTIONS(KERBEROS_SERVICE_ISSUER_BINDING)
 
-typedef struct ssh_authn_context_st {
-    ASN1_INTEGER      *version;
-    ASN1_UTF8STRING   *auth_method;
-    ASN1_OCTET_STRING *session_id;
-    ASN1_UTF8STRING   *key_fingerprint;  /* [0] EXPLICIT OPTIONAL */
-    ASN1_UTF8STRING   *client_address;   /* [1] EXPLICIT OPTIONAL */
-} SSH_AUTHN_CONTEXT;
-
-DECLARE_ASN1_FUNCTIONS(SSH_AUTHN_CONTEXT)
-
 ASN1_SEQUENCE(SSH_AUTHN_CONTEXT) = {
     ASN1_SIMPLE(SSH_AUTHN_CONTEXT, version,          ASN1_INTEGER),
     ASN1_SIMPLE(SSH_AUTHN_CONTEXT, auth_method,      ASN1_UTF8STRING),
@@ -140,17 +71,6 @@ ASN1_SEQUENCE(SSH_AUTHN_CONTEXT) = {
 } ASN1_SEQUENCE_END(SSH_AUTHN_CONTEXT)
 
 IMPLEMENT_ASN1_FUNCTIONS(SSH_AUTHN_CONTEXT)
-
-typedef struct oidc_authn_context_st {
-    ASN1_INTEGER              *version;
-    ASN1_UTF8STRING           *issuer;
-    ASN1_UTF8STRING           *client_id;     /* OPTIONAL, no explicit tag */
-    ASN1_OCTET_STRING         *access_token_hash;
-    STACK_OF(ASN1_UTF8STRING) *amr_values;    /* OPTIONAL SEQUENCE OF UTF8String */
-    ASN1_UTF8STRING           *client_address; /* [0] EXPLICIT OPTIONAL */
-} OIDC_AUTHN_CONTEXT;
-
-DECLARE_ASN1_FUNCTIONS(OIDC_AUTHN_CONTEXT)
 
 ASN1_SEQUENCE(OIDC_AUTHN_CONTEXT) = {
     ASN1_SIMPLE(OIDC_AUTHN_CONTEXT, version,           ASN1_INTEGER),
@@ -181,8 +101,6 @@ IMPLEMENT_ASN1_FUNCTIONS(OIDC_AUTHN_CONTEXT)
  *     name-string [1] EXPLICIT SEQUENCE OF GeneralString              *
  * }                                                                   *
  * ------------------------------------------------------------------ */
-#define OID_PKINIT_SAN "1.3.6.1.5.2.2"
-
 typedef struct {
     ASN1_INTEGER *type;
     STACK_OF(ASN1_GENERALSTRING) *components;
@@ -277,7 +195,7 @@ out:
  * krb5_free_principal().  Returns KRB5_KDB_NOENTRY if absent, or an error
  * if the SAN cannot be read.
  */
-static krb5_error_code
+krb5_error_code
 cert_get_pkinit_san_principal(krb5_context kcontext, X509 *cert,
                               krb5_principal *princ_out)
 {
@@ -323,26 +241,6 @@ out:
     sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
     return ret;
 }
-
-/*
- * Forward typedefs used by verify_host_key_registered() and the handler
- * table.  Full struct definition follows after all static helpers.
- */
-typedef EVP_PKEY *(*s4u_parse_pubkey_fn)(const unsigned char *data,
-                                          size_t len);
-struct ipa_s4u_cert_handler;  /* completed below */
-typedef krb5_error_code (*s4u_verify_context_fn)(
-    krb5_context kcontext,
-    const struct ipa_s4u_cert_handler *h,
-    X509 *cert,
-    krb5_const_principal hint_princ,
-    unsigned int flags,
-    const void *svc_context,
-    krb5_db_entry **entry_out);
-/* Parse a service context extension from DER bytes; return opaque pointer or
- * NULL on parse / version failure.  Caller must free via free_context_fn. */
-typedef void *(*s4u_parse_context_fn)(const unsigned char *data, size_t len);
-typedef void  (*s4u_free_context_fn)(void *ctx);
 
 /* ------------------------------------------------------------------ *
  * Locate a named extension in an X.509 cert and return its value bytes.
@@ -398,7 +296,7 @@ static int cert_time_cmp(const ASN1_TIME *value, time_t now)
     return ASN1_TIME_cmp_time_t(value, now);
 }
 
-static bool cert_is_current(const X509 *cert, time_t now)
+bool cert_is_current(const X509 *cert, time_t now)
 {
     if (now == (time_t)-1)
         return false;
@@ -413,7 +311,7 @@ static bool cert_is_current(const X509 *cert, time_t now)
 /* ------------------------------------------------------------------ *
  * HKDF-SHA256 via OpenSSL 3.x EVP_KDF
  * ------------------------------------------------------------------ */
-static krb5_error_code
+krb5_error_code
 hkdf_sha256(const unsigned char *ikm, size_t ikm_len,
             const char *salt, size_t salt_len,
             const unsigned char *info, size_t info_len,
@@ -609,7 +507,7 @@ cleanup:
  * FIPS:     ECDSA P-256 using NIST SP 800-56A Rev 3 §5.6.1.2.2
  *           (48-byte HKDF output, reduce mod (n_P256 - 1) + 1)
  * ------------------------------------------------------------------ */
-static krb5_error_code
+krb5_error_code
 derive_attestation_key(const unsigned char *ikm, size_t ikm_len,
                        const char *hkdf_salt,
                        const char *hostname, const char *realm,
@@ -695,7 +593,7 @@ static EVP_PKEY *parse_der_spki_pubkey(const unsigned char *data, size_t len)
     return d2i_PUBKEY(NULL, &data, (long)len);
 }
 
-static EVP_PKEY *parse_openssh_pubkey(const unsigned char *data, size_t len)
+EVP_PKEY *parse_openssh_pubkey(const unsigned char *data, size_t len)
 {
     /*
      * OpenSSH authorized_keys format is text; make a NUL-terminated copy
@@ -869,7 +767,7 @@ out:
  * For ECDSA P-256 the service signs the digest bytes and the verifier
  * hashes them again via EVP_sha256(); both sides must use the same convention.
  * ------------------------------------------------------------------ */
-static krb5_error_code
+krb5_error_code
 verify_binding_signature(EVP_PKEY *derived_key,
                          X509_PUBKEY *spki,
                          const char *principal_str,
@@ -953,25 +851,6 @@ done:
  *   Uses ipaKrbServiceAttestationKey (DER-encoded SPKI, binary).      *
  * ------------------------------------------------------------------ */
 
-/* Which LDAP key store the handler's pubkey matching uses. */
-enum s4u_key_store {
-    S4U_KEY_STORE_ATTESTATION, /* ipaKrbServiceAttestationKey → keys[]   */
-    S4U_KEY_STORE_SSH,         /* ipasshpubkey            → ssh_pubkeys[] */
-};
-
-struct ipa_s4u_cert_handler {
-    const char             *service_type;    /* NULL = generic fallback */
-    enum s4u_key_store      key_store;
-    const char             *hkdf_salt;       /* NULL = derive from service type */
-    const char             *binding_label;   /* NULL = derive from service type */
-    const char             *context_ext_oid; /* NULL = no context extension */
-    const char             *ldap_pubkey_attr;
-    s4u_parse_pubkey_fn     parse_pubkey;
-    s4u_parse_context_fn    parse_context;   /* NULL = no context extension */
-    s4u_free_context_fn     free_context;    /* NULL = no context extension */
-    s4u_verify_context_fn   verify_context;
-};
-
 /* Forward declarations */
 static krb5_error_code ssh_s4u_verify_context(krb5_context,
                                                const struct ipa_s4u_cert_handler *,
@@ -994,7 +873,6 @@ static krb5_error_code svc_s4u_verify_context(krb5_context,
                                                unsigned int,
                                                const void *,
                                                krb5_db_entry **);
-static EVP_PKEY *parse_openssh_pubkey(const unsigned char *data, size_t len);
 static EVP_PKEY *parse_der_spki_pubkey(const unsigned char *data, size_t len);
 
 /* Context parse/free wrappers: DER-decode the extension and check version. */
@@ -1061,7 +939,7 @@ static const struct ipa_s4u_cert_handler generic_s4u_handler = {
     .verify_context   = svc_s4u_verify_context,
 };
 
-static const struct ipa_s4u_cert_handler *
+const struct ipa_s4u_cert_handler *
 find_handler(const char *service_type)
 {
     for (size_t i = 0; i < N_S4U_HANDLERS; i++) {
@@ -1093,7 +971,7 @@ find_handler(const char *service_type)
  *               KRB5_KDB_NOENTRY for this case pending Phase 2 design work
  *               (see doc/designs/krb-s4u-x509-assertion.md Open Questions).
  */
-static krb5_error_code
+krb5_error_code
 s4u_lookup_cert_user(krb5_context kcontext,
                      X509 *cert,
                      krb5_const_principal hint_princ,
@@ -1724,7 +1602,7 @@ svc_s4u_verify_context(krb5_context kcontext,
  * so that unit tests can call it with an explicit fips_mode without   *
  * relying on the system's FIPS state.                                 *
  * ------------------------------------------------------------------ */
-static krb5_error_code
+krb5_error_code
 ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
                                    const krb5_data *client_cert,
                                    krb5_const_principal princ,

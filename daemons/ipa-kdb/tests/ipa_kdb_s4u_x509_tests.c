@@ -38,8 +38,8 @@
 #include <openssl/rand.h>
 #include <openssl/err.h>
 
-/* Pull in the implementation under test, including all static functions. */
-#include "../ipa_kdb_s4u_x509.c"
+#include "ipa_kdb.h"
+#include "ipa_kdb_s4u_x509.h"
 
 /* ------------------------------------------------------------------ *
  * Stubs for external IPA-KDB functions used by ipa_kdb_s4u_x509.c   *
@@ -1716,10 +1716,11 @@ static void test_ssh_s4u_verify_context_mismatch(void **state)
     assert_int_equal(krb5_parse_name(kctx, "bob@EXAMPLE.COM", &hint), 0);
 
     krb5_db_entry *entry_out = NULL;
-    krb5_error_code ret = ssh_s4u_verify_context(kctx, &s4u_handlers[0],
-                                                   cert, hint,
-                                                   KRB5_KDB_FLAG_CLIENT,
-                                                   NULL, &entry_out);
+    const struct ipa_s4u_cert_handler *handler = find_handler("ssh");
+
+    krb5_error_code ret = handler->verify_context(kctx, handler, cert, hint,
+                                                  KRB5_KDB_FLAG_CLIENT,
+                                                  NULL, &entry_out);
 
     assert_int_equal(ret, KRB5KDC_ERR_CLIENT_NAME_MISMATCH);
     assert_null(entry_out);
