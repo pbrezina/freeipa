@@ -389,17 +389,18 @@ done:
     return ret;
 }
 
-krb5_error_code
-ipadb_get_workload_identity_user(krb5_context context,
-                                 krb5_const_principal principal,
-                                 krb5_principal *user_out)
+/* Policy lookups must distinguish virtual WIs from stored names and aliases. */
+static krb5_error_code
+ipadb_get_workload_identity_user_entry(krb5_context context,
+                                        krb5_const_principal principal,
+                                        krb5_db_entry **entry_out)
 {
     struct ipadb_context *ipactx = ipadb_get_context(context);
     krb5_db_entry *entry = NULL;
     uint32_t uid;
     krb5_error_code ret;
 
-    *user_out = NULL;
+    *entry_out = NULL;
 
     if (!ipactx) {
         return KRB5_KDB_DBNOTINITED;
@@ -423,7 +424,8 @@ ipadb_get_workload_identity_user(krb5_context context,
         goto done;
     }
 
-    ret = krb5_copy_principal(context, entry->princ, user_out);
+    *entry_out = entry;
+    entry = NULL;
 
 done:
     if (entry) {
@@ -431,6 +433,47 @@ done:
     }
 
     return ret;
+}
+
+krb5_error_code
+ipadb_get_workload_identity_user(krb5_context context,
+                                 krb5_const_principal principal,
+                                 krb5_principal *user_out)
+{
+    krb5_db_entry *entry = NULL;
+    krb5_error_code ret;
+
+    *user_out = NULL;
+    ret = ipadb_get_workload_identity_user_entry(context, principal, &entry);
+    if (ret || !entry) {
+        return ret;
+    }
+
+    ret = krb5_copy_principal(context, entry->princ, user_out);
+    ipadb_free_principal(context, entry);
+
+    return ret;
+}
+
+krb5_error_code
+ipadb_get_workload_identity_lifetime(krb5_context context,
+                                     krb5_const_principal principal,
+                                     krb5_deltat *lifetime_out)
+{
+    krb5_db_entry *entry = NULL;
+    krb5_error_code ret;
+
+    *lifetime_out = 0;
+    ret = ipadb_get_workload_identity_user_entry(context, principal, &entry);
+    if (ret || !entry) {
+        return ret;
+    }
+
+    wi_apply_ticket_policy(entry);
+    *lifetime_out = entry->max_life;
+    ipadb_free_principal(context, entry);
+
+    return 0;
 }
 
 /* Shared resolver; callers establish a stored miss and an allowed context. */

@@ -225,6 +225,54 @@ done:
     return kerr;
 }
 
+#ifdef BUILD_IPA_S4U_X509
+static krb5_error_code
+ipa_kdcpolicy_check_wi(krb5_context context, const krb5_kdc_req *request,
+                       const krb5_db_entry *server, const krb5_ticket *ticket,
+                       const char **status, krb5_deltat *lifetime_out)
+{
+    const krb5_ticket *evidence;
+    krb5_deltat limit = 0;
+    krb5_error_code ret;
+
+    /* Only final local S4U2Proxy service tickets. Cross-realm delegation can
+     * obtain the subject from the PAC rather than the evidence client name. */
+    if (!(request->kdc_options & KDC_OPT_CNAME_IN_ADDL_TKT) ||
+        ipadb_is_tgs_princ(context, server->princ) ||
+        !krb5_realm_compare(context, ticket->server, server->princ)) {
+        return 0;
+    }
+
+    if (!request->second_ticket || !request->second_ticket[0] ||
+        !request->second_ticket[0]->enc_part2 ||
+        !request->second_ticket[0]->enc_part2->client) {
+        *status = "Missing decrypted S4U2Proxy evidence ticket";
+        return KRB5KDC_ERR_POLICY;
+    }
+
+    /* MIT decrypts the request's evidence ticket before calling kdcpolicy.
+     * The callback's ticket argument is the requesting service's TGT. */
+    evidence = request->second_ticket[0];
+    if (ipadb_is_tgs_princ(context, evidence->server) ||
+        !krb5_realm_compare(context, evidence->server, server->princ)) {
+        return 0;
+    }
+
+    ret = ipadb_get_workload_identity_lifetime(
+        context, evidence->enc_part2->client, &limit);
+    if (ret) {
+        *status = "Cannot resolve workload identity lifetime policy";
+        return ret;
+    }
+
+    if (limit > 0 && (*lifetime_out == 0 || limit < *lifetime_out)) {
+        *lifetime_out = limit;
+    }
+
+    return 0;
+}
+#endif
+
 static krb5_error_code
 ipa_kdcpolicy_check_tgs(krb5_context context, krb5_kdcpolicy_moddata moddata,
                         const krb5_kdc_req *request,
@@ -300,6 +348,16 @@ ipa_kdcpolicy_check_tgs(krb5_context context, krb5_kdcpolicy_moddata moddata,
     kerr = 0;
 
 apply_limits:
+#ifdef BUILD_IPA_S4U_X509
+    /* Client lookup is optional in MIT's TGS path, and is skipped entirely
+     * for NO_AUTH_DATA_REQUIRED targets. Enforce WI policy independently
+     * of target e_data; indicator policies below may only tighten its limit. */
+    kerr = ipa_kdcpolicy_check_wi(context, request, server, ticket, status,
+                                 lifetime_out);
+    if (kerr)
+        goto end;
+#endif
+
     /* Apply per-indicator ticket lifetime limits for S4U2Self indicators.
      * ssh-authn:* and oidc-authn:* indicators are set by ipadb_v9_issue_pac()
      * during S4U2Self and propagate into delegated (S4U2Proxy) tickets.
@@ -342,8 +400,15 @@ apply_limits:
     }
 
     if (pol_limits != NULL) {
-        if (pol_limits->max_life != 0)
-            jitter(pol_limits->max_life, lifetime_out);
+        if (pol_limits->max_life != 0) {
+            krb5_deltat lifetime = 0;
+
+            jitter(pol_limits->max_life, &lifetime);
+            if (lifetime != 0 &&
+                (*lifetime_out == 0 || lifetime < *lifetime_out)) {
+                *lifetime_out = lifetime;
+            }
+        }
         if (pol_limits->max_renewable_life != 0)
             *renew_lifetime_out = pol_limits->max_renewable_life;
     }

@@ -356,6 +356,12 @@ krb5_error_code ipadb_get_workload_identity_user(
     krb5_context context, krb5_const_principal principal,
     krb5_principal *user_out);
 
+/* Effective virtual-WI ticket limit. Return 0 and a zero limit for non-workload
+ * names or stored principals/aliases; propagate resolution failures. */
+krb5_error_code ipadb_get_workload_identity_lifetime(
+    krb5_context context, krb5_const_principal principal,
+    krb5_deltat *lifetime_out);
+
 /* Shared resolver for certificate-attestation and S4U2Proxy client lookup.
  * Call only after a stored-principal miss and checking the lookup context.
  * Preserve the requested workload name while loading its original user. */

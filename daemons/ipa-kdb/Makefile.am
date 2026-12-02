@@ -157,6 +157,10 @@ ipa_kdb_s4u_x509_tests_SOURCES = \
 	ipa_kdb_workload_identity.c \
 	$(NULL)
 ipa_kdb_s4u_x509_tests_CPPFLAGS = $(AM_CPPFLAGS)
+if BUILD_IPA_KDCPOLICY_PLUGIN
+ipa_kdb_s4u_x509_tests_SOURCES += ipa_kdb_kdcpolicy.c
+ipa_kdb_s4u_x509_tests_CPPFLAGS += -DTEST_IPA_KDCPOLICY
+endif
 ipa_kdb_s4u_x509_tests_CFLAGS = $(CMOCKA_CFLAGS)
 ipa_kdb_s4u_x509_tests_LDFLAGS = -Wl,--wrap=krb5_c_random_make_octets
 ipa_kdb_s4u_x509_tests_LDADD =  \
