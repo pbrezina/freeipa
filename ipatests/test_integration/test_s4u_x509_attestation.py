@@ -23,6 +23,8 @@ from __future__ import absolute_import
 import textwrap
 from contextlib import ExitStack
 
+import pytest
+
 from ipatests.test_integration.test_trust import BaseTestTrust
 from ipatests.pytest_ipa.integration import tasks
 from ipapython.ipautil import ipa_generate_password
@@ -533,7 +535,8 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
             f"Expected 'ssh-authn:password' in indicators; got {indicators!r}"
         )
 
-    def test_workload_identity_ssh_reuse(self):
+    @pytest.mark.parametrize('restricted', [False, True])
+    def test_workload_identity_ssh_reuse(self, restricted):
         """Delegate a workload identity to SSH, then reacquire it unchanged."""
         hostname = self.master.hostname
         realm = self.master.domain.realm
@@ -541,14 +544,46 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
         keytab = '/etc/ipa/s4u_x509_workload_identity.keytab'
         rule = 's4u-workload-test'
         target = 's4u-workload-test-target'
+        denied_user = 'wiunlisted'
+        group_dn = (
+            f'cn={rule}-users,cn=s4u2proxy,cn=etc,'
+            f'{self.master.domain.basedn}'
+        )
 
         def remove(*args):
             tasks.kinit_admin(self.master)
             self.master.run_command(['ipa', *args], raiseonerr=False)
 
+        def remove_group():
+            tasks.kinit_admin(self.master)
+            self.master.run_command([
+                'ldapdelete', '-Y', 'GSSAPI', '-H', f'ldap://{hostname}',
+                group_dn,
+            ], raiseonerr=False)
+
         tasks.kinit_admin(self.master)
 
         with ExitStack() as cleanup:
+            if restricted:
+                tasks.create_active_user(
+                    self.master, denied_user, password=ipa_generate_password(),
+                    first='Unlisted', last='Workload',
+                )
+                cleanup.callback(remove, 'user-del', denied_user)
+                # create_active_user() destroys all credential caches.
+                tasks.kinit_admin(self.master)
+                self.master.run_command([
+                    'ldapadd', '-Y', 'GSSAPI', '-H', f'ldap://{hostname}',
+                ], stdin_text=textwrap.dedent(f"""\
+                    dn: {group_dn}
+                    objectClass: top
+                    objectClass: nsContainer
+                    objectClass: groupOfPrincipals
+                    cn: {rule}-users
+                    memberPrincipal: {self.ipa_test_user}@{realm}
+                """))
+                cleanup.callback(remove_group)
+
             self.master.run_command(['ipa', 'service-add', service])
             cleanup.callback(remove, 'service-del', service)
 
@@ -575,7 +610,10 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
             ])
             cleanup.callback(remove, 'servicedelegationtarget-del', target)
 
-            self.master.run_command(['ipa', 'servicedelegationrule-add', rule])
+            rule_args = ['ipa', 'servicedelegationrule-add', rule]
+            if restricted:
+                rule_args.append(f'--setattr=ipaAllowToImpersonate={group_dn}')
+            self.master.run_command(rule_args)
             cleanup.callback(remove, 'servicedelegationrule-del', rule)
 
             self.master.run_command([
@@ -633,6 +671,11 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                         'kinit', '-f', '-k', '-t', {keytab!r},
                         {service!r} + '@' + {realm!r},
                     ], check=True)
+                    if {restricted!r}:
+                        # The same restricted rule permits ordinary Alice.
+                        subprocess.run([
+                            'kvno', '-U', {self.ipa_test_user!r}, '-P', host,
+                        ], check=True)
                     with acquire_kerberos_workload_identity(
                         {self.ipa_test_user!r} + '@' + {realm!r},
                         {self.attest_pubkey_path!r}, keytab_path={keytab!r},
@@ -652,6 +695,34 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                         incoming = accept(proxy.step())
                         assert incoming == wi_princ
                     assert os.environ['KRB5CCNAME'] == service_cache
+
+                    if {restricted!r}:
+                        # Fresh service and workload caches force a new TGS.
+                        os.environ['KRB5CCNAME'] = (
+                            'FILE:' + directory + '/unlisted-service'
+                        )
+                        subprocess.run([
+                            'kinit', '-f', '-k', '-t', {keytab!r},
+                            {service!r} + '@' + {realm!r},
+                        ], check=True)
+                        with acquire_kerberos_workload_identity(
+                            {denied_user!r} + '@' + {realm!r},
+                            {self.attest_pubkey_path!r},
+                            keytab_path={keytab!r},
+                        ):
+                            denied_context = gssapi.SecurityContext(
+                                name=host_name, usage='initiate',
+                                mech=gssapi.MechType.kerberos,
+                            )
+                            try:
+                                denied_context.step()
+                            except gssapi.exceptions.GSSError as error:
+                                # MIT BADOPTION, signed or unsigned.
+                                assert error.min_code in (
+                                    -1765328371, (-1765328371 & 0xffffffff),
+                                ), str(error)
+                            else:
+                                raise AssertionError('Unlisted user delegated')
 
                     # SSH attests the workload identity using its own TGT.
                     os.environ['KRB5CCNAME'] = 'FILE:' + directory + '/ssh'

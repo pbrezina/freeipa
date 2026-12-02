@@ -377,6 +377,50 @@ done:
     return ret;
 }
 
+krb5_error_code
+ipadb_get_workload_identity_user(krb5_context context,
+                                 krb5_const_principal principal,
+                                 krb5_principal *user_out)
+{
+    struct ipadb_context *ipactx = ipadb_get_context(context);
+    krb5_db_entry *entry = NULL;
+    uint32_t uid;
+    krb5_error_code ret;
+
+    *user_out = NULL;
+
+    if (!ipactx) {
+        return KRB5_KDB_DBNOTINITED;
+    }
+
+    if (!wi_principal_uid(context, principal, &uid) ||
+        !wi_local_principal(ipactx, principal)) {
+        return 0;
+    }
+
+    /* CLIENT alone cannot resolve virtual names. Stored accounts and aliases
+     * must win here just as they do during credential resolution. */
+    ret = ipadb_get_principal(context, principal, KRB5_KDB_FLAG_CLIENT, &entry);
+    if (ret != KRB5_KDB_NOENTRY) {
+        goto done;
+    }
+
+    ret = wi_get_original_user(context, ipactx, uid, KRB5_KDB_FLAG_CLIENT,
+                               &entry);
+    if (ret) {
+        goto done;
+    }
+
+    ret = krb5_copy_principal(context, entry->princ, user_out);
+
+done:
+    if (entry) {
+        ipadb_free_principal(context, entry);
+    }
+
+    return ret;
+}
+
 /* Shared resolver; callers establish a stored miss and an allowed context. */
 krb5_error_code
 ipadb_resolve_workload_identity(krb5_context context,

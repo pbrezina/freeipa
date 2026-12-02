@@ -41,6 +41,7 @@ struct ipadb_context g_fake_ctx = {
 
 const char *g_expected_principal;
 unsigned int g_expected_flags;
+unsigned int g_expected_workload_flags;
 krb5_db_entry *g_last_freed_entry;
 
 int krb5_klog_syslog(int l, const char *format, ...)
@@ -72,6 +73,10 @@ krb5_error_code ipadb_get_principal(krb5_context kcontext,
                                     krb5_db_entry **entry)
 {
     if (ipadb_is_workload_identity_principal(kcontext, search_for)) {
+        if (g_expected_workload_flags) {
+            assert_int_equal(flags, g_expected_workload_flags);
+            g_expected_workload_flags = 0;
+        }
         *entry = mock_ptr_type(krb5_db_entry *);
         return *entry ? 0 : mock_type(krb5_error_code);
     }

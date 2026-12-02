@@ -36,6 +36,7 @@ extern struct ipadb_context g_fake_ctx;
 
 extern const char *g_expected_principal;
 extern unsigned int g_expected_flags;
+extern unsigned int g_expected_workload_flags;
 extern krb5_db_entry *g_last_freed_entry;
 
 void mock_wi_owner_search(int count);

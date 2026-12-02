@@ -89,6 +89,8 @@ check_PROGRAMS = ipa_kdb_tests
 if BUILD_IPA_S4U_X509
 TESTS += ipa_kdb_s4u_x509_tests
 check_PROGRAMS += ipa_kdb_s4u_x509_tests
+TESTS += ipa_kdb_delegation_tests
+check_PROGRAMS += ipa_kdb_delegation_tests
 endif
 endif
 
@@ -164,6 +166,12 @@ ipa_kdb_s4u_x509_tests_LDADD =  \
 	$(OPENSSL_LIBS)		\
 	-lkdb5			\
 	$(NULL)
+
+# Exercise the real ACL matcher with mocked directory and original-user reads.
+ipa_kdb_delegation_tests_SOURCES = tests/ipa_kdb_delegation_tests.c
+ipa_kdb_delegation_tests_CFLAGS = $(CMOCKA_CFLAGS) -ffunction-sections
+ipa_kdb_delegation_tests_LDFLAGS = -Wl,--gc-sections
+ipa_kdb_delegation_tests_LDADD = $(CMOCKA_LIBS) $(KRB5_LIBS) $(LDAP_LIBS)
 
 appdir = $(libexecdir)/ipa
 app_PROGRAMS = ipa-print-pac

@@ -883,6 +883,7 @@ static int wi_test_setup(void **state)
 
     g_last_freed_entry = NULL;
     g_expected_principal = NULL;
+    g_expected_workload_flags = 0;
     *state = test;
 
     return 0;
@@ -893,6 +894,7 @@ static int wi_test_teardown(void **state)
     struct wi_test_state *test = *state;
 
     assert_null(g_expected_principal);
+    assert_int_equal(g_expected_workload_flags, 0);
 
     krb5_free_principal(test->context, test->wi_princ);
     krb5_free_principal(test->context, test->user.princ);
@@ -943,6 +945,78 @@ static void test_wi_s4u2proxy_resolution(void **state)
     assert_ptr_equal(out->e_data, &test->ied);
     assert_string_equal(test->ied.user, "alice");
     assert_int_equal(out->max_life, 600);
+}
+
+static void test_wi_policy_user(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_principal user = NULL;
+
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_NOENTRY);
+    mock_wi_owner(&test->user, "alice@EXAMPLE.COM",
+                  KRB5_KDB_FLAG_CLIENT, true);
+    g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+
+    assert_int_equal(ipadb_get_workload_identity_user(
+                        test->context, test->wi_princ, &user), 0);
+    assert_true(krb5_principal_compare(test->context, user, test->user.princ));
+    assert_false(krb5_principal_compare(test->context, user, test->wi_princ));
+    assert_ptr_equal(g_last_freed_entry, &test->user);
+    krb5_free_principal(test->context, user);
+}
+
+static void test_wi_policy_stored_precedence(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_principal user = NULL;
+
+    /* A stored workload-shaped name may be an alias of an ordinary user. */
+    will_return(ipadb_get_context, &g_fake_ctx);
+    g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+    will_return(ipadb_get_principal, &test->user);
+
+    assert_int_equal(ipadb_get_workload_identity_user(
+                        test->context, test->wi_princ, &user), 0);
+    assert_null(user);
+    assert_ptr_equal(g_last_freed_entry, &test->user);
+}
+
+static void test_wi_policy_directory_error(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_principal user = NULL;
+
+    will_return(ipadb_get_context, &g_fake_ctx);
+    g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_SERVER_INTERNAL_ERR);
+
+    assert_int_equal(ipadb_get_workload_identity_user(
+                        test->context, test->wi_princ, &user),
+                     KRB5_KDB_SERVER_INTERNAL_ERR);
+    assert_null(user);
+}
+
+static void test_wi_policy_non_workload(void **state)
+{
+    struct wi_test_state *test = *state;
+    const char *names[] = {
+        "alice@EXAMPLE.COM", "BOT-operator@EXAMPLE.COM",
+        WI_TEST_NAME "@FOREIGN.COM",
+    };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        krb5_principal principal = NULL, user = NULL;
+
+        assert_int_equal(krb5_parse_name(test->context, names[i],
+                                         &principal), 0);
+        will_return(ipadb_get_context, &g_fake_ctx);
+        assert_int_equal(ipadb_get_workload_identity_user(
+                            test->context, principal, &user), 0);
+        assert_null(user);
+        krb5_free_principal(test->context, principal);
+    }
 }
 
 static void test_wi_owner_principal_fallback(void **state)
@@ -1318,6 +1392,14 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test_setup_teardown(test_wi_owner_resolution,
                                         wi_test_setup, wi_test_teardown),
         cmocka_unit_test_setup_teardown(test_wi_s4u2proxy_resolution,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_policy_user,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_policy_stored_precedence,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_policy_directory_error,
+                                        wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_policy_non_workload,
                                         wi_test_setup, wi_test_teardown),
         cmocka_unit_test_setup_teardown(test_wi_owner_principal_fallback,
                                         wi_test_setup, wi_test_teardown),

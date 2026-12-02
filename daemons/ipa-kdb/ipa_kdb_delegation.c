@@ -140,8 +140,9 @@ end:
 #endif
 
 static krb5_error_code
-ipadb_match_acl(krb5_context kcontext, LDAPMessage *ldap_acl,
-                krb5_const_principal client, krb5_const_principal target)
+ipadb_match_acl_principal(krb5_context kcontext, LDAPMessage *ldap_acl,
+                          krb5_const_principal client,
+                          krb5_const_principal target)
 {
     struct ipadb_context *ipactx;
     LDAPMessage *rule;
@@ -215,6 +216,34 @@ end:
     krb5_free_unparsed_name(kcontext, client_princ);
     krb5_free_unparsed_name(kcontext, target_princ);
     return kerr;
+}
+
+static krb5_error_code
+ipadb_match_acl(krb5_context context, LDAPMessage *ldap_acl,
+                krb5_const_principal client, krb5_const_principal target)
+{
+    krb5_error_code ret;
+
+    ret = ipadb_match_acl_principal(context, ldap_acl, client, target);
+#ifdef BUILD_IPA_S4U_X509
+    if (ret == KRB5KDC_ERR_BADOPTION) {
+        krb5_principal user = NULL;
+        krb5_error_code kerr;
+
+        /* Explicit workload and ANY-client grants take precedence. Only the
+         * client allow-list may use the original user, never ticket identity. */
+        kerr = ipadb_get_workload_identity_user(context, client, &user);
+        if (kerr) {
+            return kerr;
+        }
+        if (user) {
+            ret = ipadb_match_acl_principal(context, ldap_acl, user, target);
+            krb5_free_principal(context, user);
+        }
+    }
+#endif
+
+    return ret;
 }
 
 /* Ok terminology is confusing here so read carefully:
