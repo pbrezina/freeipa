@@ -36,6 +36,17 @@
 #define WI_SUFFIX_LENGTH 16
 #define WI_NAME_MAX 32
 
+#define WI_MAX_TICKET_LIFE (5 * 60)
+
+static void
+wi_apply_ticket_policy(krb5_db_entry *entry)
+{
+    /* Zero means no client-specific limit. Preserve tighter limits. */
+    if (entry->max_life == 0 || entry->max_life > WI_MAX_TICKET_LIFE) {
+        entry->max_life = WI_MAX_TICKET_LIFE;
+    }
+}
+
 /* A canonical, nonzero POSIX UID. UINT32_MAX is the invalid UID sentinel. */
 static bool
 wi_parse_uid(const char *data, size_t length, uint32_t *uid)
@@ -257,9 +268,10 @@ ipadb_make_workload_identity_principal(krb5_context context,
         goto done;
     }
 
-    /* Keep the backing account, policy, and authorization identity. */
+    /* Keep the backing account and authorization identity, but cap WI life. */
     krb5_free_principal(context, entry->princ);
     entry->princ = wi_princ;
+    wi_apply_ticket_policy(entry);
 
 done:
     ldap_value_free_len(values);
@@ -463,6 +475,7 @@ ipadb_resolve_workload_identity(krb5_context context,
 
     krb5_free_principal(context, entry->princ);
     entry->princ = wi_princ;
+    wi_apply_ticket_policy(entry);
     *entry_out = entry;
 
     return 0;
