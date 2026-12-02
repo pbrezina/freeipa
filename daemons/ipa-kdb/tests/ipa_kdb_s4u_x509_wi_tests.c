@@ -451,19 +451,28 @@ static void test_make_wi_principal(void **state)
     krb5_key_data key = { 0 };
     krb5_db_entry entry = {
         .e_data = (krb5_octet *)&ied,
-        .max_life = 600,
         .n_key_data = 1,
         .key_data = &key,
     };
     struct berval uid = { .bv_len = 10, .bv_val = "4294967294" };
     struct berval *values[] = { &uid, NULL };
     krb5_principal first = NULL;
-    const char *users[] = { "alice@EXAMPLE.COM", "BOT-operator@EXAMPLE.COM" };
+    const struct {
+        const char *user;
+        krb5_deltat max_life;
+        krb5_deltat expected;
+    } cases[] = {
+        { "alice@EXAMPLE.COM", 0, 300 },
+        { "BOT-operator@EXAMPLE.COM", 120, 120 },
+        { "alice@EXAMPLE.COM", 600, 300 },
+    };
 
     assert_int_equal(krb5_init_context(&context), 0);
 
-    for (size_t i = 0; i < sizeof(users) / sizeof(users[0]); i++) {
-        assert_int_equal(krb5_parse_name(context, users[i], &entry.princ), 0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        entry.max_life = cases[i].max_life;
+        assert_int_equal(krb5_parse_name(context, cases[i].user,
+                                         &entry.princ), 0);
         assert_false(ipadb_is_workload_identity_principal(context, entry.princ));
 
         mock_wi_uid(&ied, values);
@@ -479,7 +488,7 @@ static void test_make_wi_principal(void **state)
         assert_ptr_equal(entry.e_data, &ied);
         assert_ptr_equal(entry.key_data, &key);
         assert_int_equal(entry.n_key_data, 1);
-        assert_int_equal(entry.max_life, 600);
+        assert_int_equal(entry.max_life, cases[i].expected);
 
         if (i == 0) {
             first = entry.princ;
@@ -920,7 +929,7 @@ static void test_wi_owner_resolution(void **state)
                                        test->wi_princ));
     assert_ptr_equal(out->e_data, &test->ied);
     assert_string_equal(test->ied.user, "alice");
-    assert_int_equal(out->max_life, 600);
+    assert_int_equal(out->max_life, 300);
     assert_null(g_last_freed_entry);
 }
 
@@ -944,7 +953,7 @@ static void test_wi_s4u2proxy_resolution(void **state)
         krb5_principal_compare(test->context, out->princ, test->wi_princ));
     assert_ptr_equal(out->e_data, &test->ied);
     assert_string_equal(test->ied.user, "alice");
-    assert_int_equal(out->max_life, 600);
+    assert_int_equal(out->max_life, 300);
 }
 
 static void test_wi_policy_user(void **state)
