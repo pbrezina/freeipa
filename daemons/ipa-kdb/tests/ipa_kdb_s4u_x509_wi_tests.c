@@ -25,6 +25,14 @@
 #include <string.h>
 #include <stdlib.h>
 
+#ifdef TEST_IPA_KDCPOLICY
+#include <krb5/kdcpolicy_plugin.h>
+
+krb5_error_code kdcpolicy_ipakdb_initvt(krb5_context context,
+                                        int maj_ver, int min_ver,
+                                        krb5_plugin_vtable vtable);
+#endif
+
 static bool wi_mock_random;
 
 krb5_error_code __real_krb5_c_random_make_octets(krb5_context context,
@@ -956,17 +964,21 @@ static void test_wi_s4u2proxy_resolution(void **state)
     assert_int_equal(out->max_life, 300);
 }
 
-static void test_wi_policy_user(void **state)
+static void mock_wi_policy_user(struct wi_test_state *test)
 {
-    struct wi_test_state *test = *state;
-    krb5_principal user = NULL;
-
     will_return(ipadb_get_principal, NULL);
     will_return(ipadb_get_principal, KRB5_KDB_NOENTRY);
     mock_wi_owner(&test->user, "alice@EXAMPLE.COM",
                   KRB5_KDB_FLAG_CLIENT, true);
     g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+}
 
+static void test_wi_policy_user(void **state)
+{
+    struct wi_test_state *test = *state;
+    krb5_principal user = NULL;
+
+    mock_wi_policy_user(test);
     assert_int_equal(ipadb_get_workload_identity_user(
                         test->context, test->wi_princ, &user), 0);
     assert_true(krb5_principal_compare(test->context, user, test->user.princ));
@@ -974,6 +986,204 @@ static void test_wi_policy_user(void **state)
     assert_ptr_equal(g_last_freed_entry, &test->user);
     krb5_free_principal(test->context, user);
 }
+
+static void test_wi_policy_lifetime(void **state)
+{
+    struct wi_test_state *test = *state;
+    const struct {
+        krb5_deltat max_life;
+        krb5_deltat expected;
+    } cases[] = { { 600, 300 }, { 120, 120 } };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        krb5_deltat lifetime = 0;
+
+        test->user.max_life = cases[i].max_life;
+        mock_wi_policy_user(test);
+
+        assert_int_equal(
+            ipadb_get_workload_identity_lifetime(
+                test->context, test->wi_princ, &lifetime), 0);
+        assert_int_equal(lifetime, cases[i].expected);
+        assert_ptr_equal(g_last_freed_entry, &test->user);
+    }
+}
+
+#ifdef TEST_IPA_KDCPOLICY
+struct wi_policy_test_state {
+    struct wi_test_state *wi;
+    struct krb5_kdcpolicy_vtable_st vt;
+    krb5_kdc_req request;
+    krb5_db_entry server;
+    struct ipadb_e_data ied;
+    krb5_ticket header;
+    krb5_enc_tkt_part header_enc;
+    krb5_ticket evidence;
+    krb5_enc_tkt_part evidence_enc;
+    krb5_ticket *second_ticket[2];
+};
+
+static int wi_policy_setup(void **state)
+{
+    struct wi_policy_test_state *test = calloc(1, sizeof(*test));
+    void *wi = NULL;
+
+    assert_non_null(test);
+    assert_int_equal(wi_test_setup(&wi), 0);
+    test->wi = wi;
+    assert_int_equal(
+        krb5_parse_name(test->wi->context, "krbtgt/EXAMPLE.COM@EXAMPLE.COM",
+                        &test->header.server), 0);
+    assert_int_equal(
+        krb5_parse_name(test->wi->context, "mcp/issuer@EXAMPLE.COM",
+                        &test->header_enc.client), 0);
+    assert_int_equal(
+        krb5_parse_name(test->wi->context, "nfs/target@EXAMPLE.COM",
+                        &test->server.princ), 0);
+    assert_int_equal(
+        kdcpolicy_ipakdb_initvt(test->wi->context, 1, 1,
+                                (krb5_plugin_vtable)&test->vt), 0);
+
+    g_fake_ctx.local_tgs = test->header.server;
+    test->header.enc_part2 = &test->header_enc;
+    test->evidence.server = test->header_enc.client;
+    test->evidence.enc_part2 = &test->evidence_enc;
+    test->evidence_enc.client = test->wi->wi_princ;
+    test->second_ticket[0] = &test->evidence;
+    test->request.second_ticket = test->second_ticket;
+    test->request.kdc_options = KDC_OPT_CNAME_IN_ADDL_TKT;
+    test->ied.magic = IPA_E_DATA_MAGIC;
+    *state = test;
+    return 0;
+}
+
+static int wi_policy_teardown(void **state)
+{
+    struct wi_policy_test_state *test = *state;
+    void *wi = test->wi;
+
+    g_fake_ctx.local_tgs = NULL;
+    krb5_free_principal(test->wi->context, test->header.server);
+    krb5_free_principal(test->wi->context, test->header_enc.client);
+    krb5_free_principal(test->wi->context, test->server.princ);
+    free(test);
+    return wi_test_teardown(&wi);
+}
+
+static void check_wi_policy(struct wi_policy_test_state *test,
+                             krb5_deltat expected,
+                             krb5_error_code expected_ret)
+{
+    const char *indicators[] = { "ssh-authn:gssapi", NULL };
+    const char *status = NULL;
+    krb5_deltat lifetime = -1, renewable = -1;
+    krb5_flags attributes = test->server.attributes;
+
+    /* The outer TGS policy check reads the context before WI resolution. */
+    will_return(ipadb_get_context, &g_fake_ctx);
+    assert_int_equal(
+        test->vt.check_tgs(test->wi->context, NULL, &test->request,
+                           &test->server, &test->header, indicators, &status,
+                           &lifetime, &renewable),
+        expected_ret);
+    if (expected_ret) {
+        assert_non_null(status);
+    } else {
+        assert_null(status);
+        assert_int_equal(lifetime, expected);
+        assert_int_equal(renewable, 0);
+    }
+    assert_int_equal(test->server.attributes, attributes);
+}
+
+static void test_wi_tgs_limits(void **state)
+{
+    struct wi_policy_test_state *test = *state;
+    struct ipadb_s4u_ind_limit indicator = {
+        .indicator = "ssh-authn:gssapi",
+    };
+    const struct {
+        krb5_flags flags;
+        bool metadata;
+        bool wi_client;
+        krb5_deltat max_life;
+        krb5_deltat indicator_limit;
+        krb5_deltat expected;
+    } cases[] = {
+        { 0, true, false, 600, 600, 600 },
+        { KRB5_KDB_NO_AUTH_DATA_REQUIRED, false, true, 600, 0, 300 },
+        { 0, true, true, 600, 600, 300 },
+        { KRB5_KDB_NO_AUTH_DATA_REQUIRED, true, true, 600, 120, 120 },
+        { KRB5_KDB_NO_AUTH_DATA_REQUIRED, true, true, 120, 600, 120 },
+    };
+
+    test->ied.s4u_ind_limits = &indicator;
+    test->ied.n_s4u_ind_limits = 1;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        test->server.attributes = cases[i].flags;
+        test->server.e_data = cases[i].metadata
+            ? (krb5_octet *)&test->ied : NULL;
+        indicator.limits.max_life = cases[i].indicator_limit;
+        if (cases[i].wi_client) {
+            test->wi->user.max_life = cases[i].max_life;
+            test->evidence_enc.client = test->wi->wi_princ;
+            mock_wi_policy_user(test->wi);
+        } else {
+            test->evidence_enc.client = test->wi->user.princ;
+            will_return(ipadb_get_context, &g_fake_ctx);
+        }
+        check_wi_policy(test, cases[i].expected, 0);
+    }
+}
+
+static void test_wi_tgs_policy_errors(void **state)
+{
+    struct wi_policy_test_state *test = *state;
+
+    test->server.attributes = KRB5_KDB_NO_AUTH_DATA_REQUIRED;
+    test->request.second_ticket = NULL;
+    check_wi_policy(test, 0, KRB5KDC_ERR_POLICY);
+
+    test->request.second_ticket = test->second_ticket;
+    test->evidence.enc_part2 = NULL;
+    check_wi_policy(test, 0, KRB5KDC_ERR_POLICY);
+
+    test->evidence.enc_part2 = &test->evidence_enc;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+    will_return(ipadb_get_principal, NULL);
+    will_return(ipadb_get_principal, KRB5_KDB_SERVER_INTERNAL_ERR);
+    check_wi_policy(test, 0, KRB5_KDB_SERVER_INTERNAL_ERR);
+}
+
+static void test_wi_tgs_policy_non_workload(void **state)
+{
+    struct wi_policy_test_state *test = *state;
+    krb5_principal target = test->server.princ;
+
+    test->request.kdc_options = 0;
+    check_wi_policy(test, 0, 0);
+
+    test->request.kdc_options = KDC_OPT_CNAME_IN_ADDL_TKT;
+    test->server.princ = test->header.server;
+    check_wi_policy(test, 0, 0);
+    test->server.princ = target;
+
+    test->evidence.server = test->header.server;
+    check_wi_policy(test, 0, 0);
+    test->evidence.server = test->header_enc.client;
+
+    /* A WI-shaped stored principal or alias has no virtual-WI limit. */
+    will_return(ipadb_get_context, &g_fake_ctx);
+    g_expected_workload_flags = KRB5_KDB_FLAG_CLIENT;
+    will_return(ipadb_get_principal, &test->wi->user);
+    check_wi_policy(test, 0, 0);
+
+    test->evidence_enc.client = test->wi->user.princ;
+    will_return(ipadb_get_context, &g_fake_ctx);
+    check_wi_policy(test, 0, 0);
+}
+#endif
 
 static void test_wi_policy_stored_precedence(void **state)
 {
@@ -1404,6 +1614,16 @@ s4u_x509_wi_tests(size_t *count)
                                         wi_test_setup, wi_test_teardown),
         cmocka_unit_test_setup_teardown(test_wi_policy_user,
                                         wi_test_setup, wi_test_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_policy_lifetime,
+                                        wi_test_setup, wi_test_teardown),
+#ifdef TEST_IPA_KDCPOLICY
+        cmocka_unit_test_setup_teardown(test_wi_tgs_limits,
+                                        wi_policy_setup, wi_policy_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_tgs_policy_errors,
+                                        wi_policy_setup, wi_policy_teardown),
+        cmocka_unit_test_setup_teardown(test_wi_tgs_policy_non_workload,
+                                        wi_policy_setup, wi_policy_teardown),
+#endif
         cmocka_unit_test_setup_teardown(test_wi_policy_stored_precedence,
                                         wi_test_setup, wi_test_teardown),
         cmocka_unit_test_setup_teardown(test_wi_policy_directory_error,

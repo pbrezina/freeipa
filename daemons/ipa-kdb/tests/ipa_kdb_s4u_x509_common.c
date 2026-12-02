@@ -267,6 +267,37 @@ krb5_error_code ipadb_is_princ_from_trusted_realm(krb5_context kcontext,
     return KRB5_KDB_NOENTRY;
 }
 
+#ifdef TEST_IPA_KDCPOLICY
+bool ipadb_is_tgs_princ(krb5_context context, krb5_const_principal principal)
+{
+    return principal->length == 2 && principal->data[0].length == 6 &&
+           memcmp(principal->data[0].data, "krbtgt", 6) == 0;
+}
+
+bool ipadb_is_cross_realm_krbtgt(krb5_const_principal principal)
+{
+    /* WI policy tests use a local header TGT, with no PAC generator. */
+    return false;
+}
+
+krb5_error_code ipadb_find_and_parse_pac(krb5_context context,
+                                         krb5_authdata **authdata,
+                                         krb5_pac *pac_out,
+                                         const char **status)
+{
+    fail_msg("Unexpected PAC lookup");
+    return KRB5KDC_ERR_POLICY;
+}
+
+krb5_error_code ipadb_check_trust_pac_content(
+    krb5_context context, const krb5_kdc_req *request,
+    const krb5_ticket *ticket, const krb5_pac pac, const char **status)
+{
+    fail_msg("Unexpected cross-realm PAC check");
+    return KRB5KDC_ERR_POLICY;
+}
+#endif
+
 /* ------------------------------------------------------------------ *
  * DER building helpers                                               *
  *                                                                     *
