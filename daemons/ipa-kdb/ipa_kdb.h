@@ -350,6 +350,12 @@ bool ipadb_is_workload_identity_principal(krb5_context context,
 krb5_error_code ipadb_make_workload_identity_principal(krb5_context context,
                                                        krb5_db_entry *entry);
 
+/* Policy-only original-user name, owned by the caller. Return 0 and NULL for
+ * non-workload names or stored principals/aliases; never return an AS entry. */
+krb5_error_code ipadb_get_workload_identity_user(
+    krb5_context context, krb5_const_principal principal,
+    krb5_principal *user_out);
+
 /* Shared resolver for certificate-attestation and S4U2Proxy client lookup.
  * Call only after a stored-principal miss and checking the lookup context.
  * Preserve the requested workload name while loading its original user. */
