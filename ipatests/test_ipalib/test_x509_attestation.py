@@ -2,20 +2,32 @@
 # Copyright (C) 2026 FreeIPA Contributors see COPYING for license
 #
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from cryptography import x509
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pyasn1.codec.der import decoder, encoder
 
 from ipalib.x509_attestation import (
     KeytabEntry,
     build_attestation_cert,
     build_oidc_attestation_cert,
     build_service_attestation_cert,
+    build_workload_identity_attestation_cert,
 )
-from ipalib.x509_attestation.asn1 import OID_PKINIT_SAN, encode_pkinit_san_value
+from ipalib.x509_attestation.asn1 import (
+    OID_PKINIT_SAN, OID_KERBEROS_SERVICE_ISSUER_BINDING,
+    OID_WORKLOAD_IDENTITY_CONTEXT, WORKLOAD_CONTEXT_MAX_PLAINTEXT,
+    encode_pkinit_san_value, encode_workload_identity_context,
+    encode_workload_encryption_algorithm, encode_workload_context_aad,
+    encode_encrypted_workload_context,
+)
 from ipalib.x509_attestation.crypto import (
-    derive_encryption_key, derive_signing_key,
+    derive_encryption_key, derive_signing_key, encrypt_workload_context,
 )
 
 pytestmark = pytest.mark.tier0
@@ -76,6 +88,169 @@ def test_encryption_key_separation():
 def test_encryption_key_invalid_inputs(ikm, principal, enctype, kvno):
     with pytest.raises(ValueError):
         derive_encryption_key(ikm, principal, enctype, kvno)
+
+
+def encrypted_context(cert):
+    raw = cert.extensions.get_extension_for_oid(
+        x509.ObjectIdentifier(OID_WORKLOAD_IDENTITY_CONTEXT),
+    ).value.value
+    envelope, rest = decoder.decode(raw)
+    assert not rest
+    assert int(envelope[0]) == 0
+    algorithm = envelope[1]
+    assert str(algorithm[0]) == "2.16.840.1.101.3.4.1.46"
+    nonce = bytes(algorithm[1][0])
+    assert len(nonce) == 12
+    assert int(algorithm[1][1]) == 16
+    return encoder.encode(algorithm), nonce, bytes(envelope[2])
+
+
+def certificate_aad(cert, algorithm):
+    binding = cert.extensions.get_extension_for_oid(
+        x509.ObjectIdentifier(OID_KERBEROS_SERVICE_ISSUER_BINDING),
+    ).value.value
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    return encode_workload_context_aad(
+        algorithm, binding, cert.serial_number,
+        cert.not_valid_before_utc, cert.not_valid_after_utc,
+        cert.subject.public_bytes(), san.value.public_bytes(),
+    )
+
+
+@pytest.mark.parametrize("enctype,length,fips", [
+    (17, 16, False), (18, 32, False), (19, 16, False), (20, 32, False),
+    (18, 32, True), (20, 32, True),
+])
+@pytest.mark.parametrize("service", ["mcp", "HTTP", r"mcp\/ops\@team\\"])
+def test_workload_encrypted_context(
+    monkeypatch, host_pubkey, enctype, length, fips, service,
+):
+    monkeypatch.setattr("ipalib.x509_attestation.cert._is_fips_mode",
+                        lambda: fips)
+    entry = KeytabEntry(f"{service}/{ISSUER_HOST}@{ISSUER_REALM}",
+                        1, enctype, b"K" * length)
+    der = build_workload_identity_attestation_cert(
+        f"alice@{USER_REALM}", host_pubkey, entry,
+    )
+    cert = x509.load_der_x509_certificate(der)
+    algorithm, nonce, encrypted = encrypted_context(cert)
+    # Empty ciphertext still has an authenticated tag.
+    assert len(encrypted) == 16
+    key = derive_encryption_key(entry.key, entry.principal, enctype, 1)
+    aad = certificate_aad(cert, algorithm)
+    assert AESGCM(key).decrypt(nonce, encrypted, aad) == b""
+    assert_user(cert, "alice")
+    signing = derive_signing_key(
+        entry.key, ISSUER_HOST, ISSUER_REALM, 1, fips, "workload_identity",
+    ).public_key()
+    if fips:
+        signing.verify(cert.signature, cert.tbs_certificate_bytes,
+                       ec.ECDSA(hashes.SHA256()))
+    else:
+        signing.verify(cert.signature, cert.tbs_certificate_bytes)
+    other = x509.load_der_x509_certificate(
+        build_workload_identity_attestation_cert(
+            f"alice@{USER_REALM}", host_pubkey, entry,
+        ),
+    )
+    assert encrypted_context(other)[1] != nonce
+    with pytest.raises(InvalidTag):
+        AESGCM(key).decrypt(nonce, encrypted[:-1] + bytes([encrypted[-1] ^ 1]),
+                            aad)
+    with pytest.raises(InvalidTag):
+        AESGCM(key).decrypt(nonce, encrypted, aad + b"changed")
+
+
+def test_workload_encryption_payload():
+    key, nonce, aad = b"K" * 32, bytes(range(12)), b"authenticated context"
+    assert encode_workload_identity_context() == b""
+    for plaintext in [b"", b"future sensitive fields",
+                      b"x" * WORKLOAD_CONTEXT_MAX_PLAINTEXT]:
+        encrypted = encrypt_workload_context(key, plaintext, nonce, aad)
+        assert AESGCM(key).decrypt(nonce, encrypted, aad) == plaintext
+    for bad_key, data, bad_nonce in [
+        (b"K" * 16, b"", nonce),
+        (key, b"", b"short"),
+        (key, b"x" * (WORKLOAD_CONTEXT_MAX_PLAINTEXT + 1), nonce),
+    ]:
+        with pytest.raises(ValueError):
+            encrypt_workload_context(bad_key, data, bad_nonce, aad)
+    with pytest.raises(ValueError):
+        encode_workload_encryption_algorithm(b"short")
+    with pytest.raises(ValueError):
+        encode_encrypted_workload_context(
+            encode_workload_encryption_algorithm(nonce), b"",
+        )
+
+
+def test_workload_aad_binding():
+    key, nonce = b"K" * 32, bytes(range(12))
+    subject = x509.Name([x509.NameAttribute(SUBJECT_NAME, "alice")])
+    args = [
+        encode_workload_encryption_algorithm(nonce), b"issuer-binding", 7,
+        datetime(2030, 1, 1, tzinfo=timezone.utc),
+        datetime(2050, 1, 1, tzinfo=timezone.utc),
+        subject.public_bytes(), b"subject-alt-name",
+    ]
+    encrypted = encrypt_workload_context(
+        key, b"", nonce, encode_workload_context_aad(*args),
+    )
+    for index, value in enumerate(args):
+        changed = args.copy()
+        if isinstance(value, bytes):
+            changed[index] = value + b"changed"
+        elif isinstance(value, int):
+            changed[index] = value + 1
+        else:
+            changed[index] = value + timedelta(seconds=1)
+        with pytest.raises(InvalidTag):
+            AESGCM(key).decrypt(
+                nonce, encrypted, encode_workload_context_aad(*changed),
+            )
+
+
+@pytest.mark.parametrize("with_san", [False, True])
+def test_workload_envelope_vector(with_san):
+    # Shared with test_workload_context_vector in the KDB tests. Cover both
+    # UTC and GeneralizedTime and a certificate with the legacy missing SAN.
+    nonce = bytes(range(12))
+    algorithm = encode_workload_encryption_algorithm(nonce)
+    subject = x509.Name([x509.NameAttribute(SUBJECT_NAME, "alice")])
+    san = x509.SubjectAlternativeName([
+        x509.OtherName(x509.ObjectIdentifier(OID_PKINIT_SAN),
+                       encode_pkinit_san_value("alice", "EXAMPLE.COM")),
+    ]).public_bytes() if with_san else b""
+    aad = encode_workload_context_aad(
+        algorithm, b"binding", 7,
+        datetime(2030, 1, 1, tzinfo=timezone.utc),
+        datetime(2050, 1, 1, tzinfo=timezone.utc),
+        subject.public_bytes(), san,
+    )
+    expected_aad = (
+        "3065020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "020110040762696e64696e670201073020170d3330303130313030303030305a180f"
+        "32303530303130313030303030305a3010310e300c06035504290c05616c6963650400"
+    )
+    if with_san:
+        expected_aad = (
+            "308198020100301e060960864801650304012e3011040c00010203040506"
+            "0708090a0b020110040762696e64696e670201073020170d333030313031"
+            "3030303030305a180f32303530303130313030303030305a3010310e300c"
+            "06035504290c05616c69636504333031a02f06062b0601050202a0253023"
+            "a00d1b0b4558414d504c452e434f4da1123010a003020101a10930071b05"
+            "616c696365"
+        )
+    assert aad.hex() == expected_aad
+    key = derive_encryption_key(
+        b"K" * 32, "mcp/mcp.example.com@EXAMPLE.COM", 18, 1,
+    )
+    encrypted = encrypt_workload_context(key, b"", nonce, aad)
+    tag = ("650080be8d7179854f7f077b1564e520" if with_san
+           else "82c5e466eb09ff0316460030b9b17f90")
+    assert encode_encrypted_workload_context(algorithm, encrypted).hex() == (
+        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100410" + tag
+    )
 
 
 @pytest.fixture
@@ -156,6 +331,10 @@ def test_cross_realm_attestation_signature(
         keytab_entry=keytab_entry, **extra,
     )
     cert = x509.load_der_x509_certificate(der)
+    with pytest.raises(x509.ExtensionNotFound):
+        cert.extensions.get_extension_for_oid(
+            x509.ObjectIdentifier(OID_WORKLOAD_IDENTITY_CONTEXT),
+        )
     assert_user(cert, "alice")
     assert [(attr.oid, attr.value) for attr in cert.issuer] == [
         (x509.NameOID.COMMON_NAME, keytab_entry.principal),

@@ -26,7 +26,10 @@ from typing import Union
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .asn1 import WORKLOAD_GCM_NONCE_LEN, WORKLOAD_CONTEXT_MAX_PLAINTEXT
 
 
 # P-256 group order n  (FIPS 186-4 §D.1.2.3 / SEC2 §2.4.2).
@@ -66,6 +69,17 @@ def derive_encryption_key(
         salt=WORKLOAD_ENCRYPTION_SALT,
         info=principal.encode() + b"\0" + struct.pack(">II", enctype, kvno),
     ).derive(ikm)
+
+
+def encrypt_workload_context(
+    key: bytes, plaintext: bytes, nonce: bytes, aad: bytes,
+) -> bytes:
+    """Return ciphertext || tag. The caller must supply a fresh nonce."""
+    if (len(key) != WORKLOAD_ENCRYPTION_KEY_LEN
+            or len(nonce) != WORKLOAD_GCM_NONCE_LEN
+            or len(plaintext) > WORKLOAD_CONTEXT_MAX_PLAINTEXT):
+        raise ValueError("Invalid workload encryption parameters")
+    return AESGCM(key).encrypt(nonce, plaintext, aad)
 
 
 def _build_hkdf_info(hostname: str, realm: str, kvno: int) -> bytes:

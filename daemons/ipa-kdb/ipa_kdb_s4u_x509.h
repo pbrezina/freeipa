@@ -46,6 +46,30 @@
 #define OID_PKINIT_SAN "1.3.6.1.5.2.2"
 
 #define WORKLOAD_ENCRYPTION_KEY_LEN 32
+#define WORKLOAD_GCM_NONCE_LEN 12
+#define WORKLOAD_GCM_TAG_LEN 16
+#define WORKLOAD_CONTEXT_MAX_PLAINTEXT 16384
+
+/* RFC 5084 GCMParameters; only an explicit 16-byte ICV is supported. */
+typedef struct workload_gcm_parameters_st {
+    ASN1_OCTET_STRING *nonce;
+    ASN1_INTEGER *icv_len;
+} WORKLOAD_GCM_PARAMETERS;
+
+DECLARE_ASN1_FUNCTIONS(WORKLOAD_GCM_PARAMETERS)
+
+typedef struct encrypted_workload_context_st {
+    ASN1_INTEGER *version;
+    X509_ALGOR *algorithm;
+    ASN1_OCTET_STRING *encrypted_data; /* ciphertext || authentication tag */
+} ENCRYPTED_WORKLOAD_CONTEXT;
+
+DECLARE_ASN1_FUNCTIONS(ENCRYPTED_WORKLOAD_CONTEXT)
+
+/* No plaintext fields yet. Keep a typed context for future extensions. */
+typedef struct workload_identity_context_st {
+    uint32_t version;
+} WORKLOAD_IDENTITY_CONTEXT;
 
 /* ------------------------------------------------------------------ *
  * ASN.1 type definitions for the custom X.509 extensions.
@@ -152,6 +176,7 @@ struct ipa_s4u_cert_handler {
     const char             *hkdf_salt;       /* NULL = derive from service type */
     const char             *binding_label;   /* NULL = derive from service type */
     const char             *context_ext_oid; /* NULL = no context extension */
+    bool                    encrypted_context; /* required, not advisory */
     const char             *ldap_pubkey_attr;
     s4u_parse_pubkey_fn     parse_pubkey;
     s4u_parse_context_fn    parse_context;   /* NULL = no context extension */
@@ -177,6 +202,16 @@ krb5_error_code derive_encryption_key(
     const unsigned char *ikm, size_t ikm_len, const char *principal,
     krb5_enctype enctype, uint32_t kvno,
     unsigned char out[WORKLOAD_ENCRYPTION_KEY_LEN]);
+
+/* Return the DER length and an OPENSSL_free()-owned AAD buffer, or <= 0. */
+int encode_workload_context_aad(X509 *cert, ENCRYPTED_WORKLOAD_CONTEXT *envelope,
+                                unsigned char **out);
+
+/* Authenticate before parsing. On success the workload handler's
+ * free_context callback owns cleanup of *context_out; errors leave it NULL. */
+krb5_error_code decrypt_workload_identity_context(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    WORKLOAD_IDENTITY_CONTEXT **context_out);
 
 krb5_error_code derive_attestation_key(const unsigned char *ikm, size_t ikm_len,
                                        const char *hkdf_salt,

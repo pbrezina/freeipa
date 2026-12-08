@@ -12,6 +12,8 @@ All structures must be byte-for-byte compatible with the C implementations in
 gss-s4u-x509-asn1.c (OpenSSH client) and ipa_kdb_s4u_x509.c (IPA KDB plugin).
 """
 
+from datetime import datetime, timezone
+
 # OIDs — must match gss-s4u-x509-internal.h
 OID_KERBEROS_SERVICE_ISSUER_BINDING = "2.16.840.1.113730.3.8.15.3.1"
 OID_SSH_AUTHN_CONTEXT = "2.16.840.1.113730.3.8.15.3.2"
@@ -22,6 +24,10 @@ OID_PKINIT_KP_CLIENTAUTH = "1.3.6.1.5.2.3.4"
 
 # KRB_NT_PRINCIPAL from RFC 4120 §6.2
 KRB_NT_PRINCIPAL = 1
+
+WORKLOAD_GCM_NONCE_LEN = 12
+WORKLOAD_GCM_TAG_LEN = 16
+WORKLOAD_CONTEXT_MAX_PLAINTEXT = 16384
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +90,64 @@ _ALG_ED25519 = _seq(
 _ALG_ECDSA_SHA256 = _seq(
     bytes([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
 )
+
+
+def encode_workload_identity_context() -> bytes:
+    """Build the workload plaintext. Version 0 has no fields yet."""
+    return b""
+
+
+def encode_workload_encryption_algorithm(nonce: bytes) -> bytes:
+    """RFC 5084 id-aes256-GCM, with a 12-byte nonce and 16-byte ICV."""
+    if len(nonce) != WORKLOAD_GCM_NONCE_LEN:
+        raise ValueError("Invalid workload encryption nonce length")
+    return _seq(
+        # id-aes256-GCM: 2.16.840.1.101.3.4.1.46
+        bytes.fromhex("060960864801650304012e")
+        + _seq(_octstr(nonce) + _int_der(WORKLOAD_GCM_TAG_LEN))
+    )
+
+
+def encode_encrypted_workload_context(
+    algorithm_der: bytes, encrypted_data: bytes,
+) -> bytes:
+    """Encode version, AlgorithmIdentifier, and ciphertext || GCM tag."""
+    if not (WORKLOAD_GCM_TAG_LEN <= len(encrypted_data)
+            <= WORKLOAD_CONTEXT_MAX_PLAINTEXT + WORKLOAD_GCM_TAG_LEN):
+        raise ValueError("Invalid encrypted workload context length")
+    return _seq(_int_der(0) + algorithm_der + _octstr(encrypted_data))
+
+
+def _time_der(value: datetime) -> bytes:
+    """Match X.509's UTC/GeneralizedTime choice and second precision."""
+    value = value.astimezone(timezone.utc)
+    if 1950 <= value.year < 2050:
+        return _tlv(0x17, value.strftime("%y%m%d%H%M%SZ").encode("ascii"))
+    return _tlv(0x18, value.strftime("%Y%m%d%H%M%SZ").encode("ascii"))
+
+
+def encode_workload_context_aad(
+    algorithm_der: bytes,
+    issuer_binding_der: bytes,
+    serial: int,
+    not_before: datetime,
+    not_after: datetime,
+    subject_der: bytes,
+    san_der: bytes,
+) -> bytes:
+    """Bind the envelope to its issuer and certificate identity/lifetime.
+
+    DER SEQUENCE { version INTEGER, algorithm AlgorithmIdentifier,
+                   issuerBinding OCTET STRING, serial INTEGER,
+                   validity SEQUENCE { notBefore Time, notAfter Time },
+                   subject Name, subjectAltName OCTET STRING }.
+    The SAN octets are empty for legacy certificates without a SAN.
+    """
+    return _seq(
+        _int_der(0) + algorithm_der + _octstr(issuer_binding_der)
+        + _int_der(serial) + _seq(_time_der(not_before) + _time_der(not_after))
+        + subject_der + _octstr(san_der)
+    )
 
 
 # ---------------------------------------------------------------------------

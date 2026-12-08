@@ -27,6 +27,7 @@
 #include <arpa/inet.h>
 #include <openssl/sha.h>
 #include <openssl/x509v3.h>
+#include <openssl/rand.h>
 
 /* ------------------------------------------------------------------ *
  * Stubs for external IPA-KDB functions used by ipa_kdb_s4u_x509.c      *
@@ -729,6 +730,76 @@ done:
     X509_PUBKEY_free(spki);
     KERBEROS_SERVICE_ISSUER_BINDING_free(ib);
     ASN1_OCTET_STRING_free(binding);
+    return ret;
+}
+
+/* Test-only writer: the production KDB only decrypts this extension. */
+int
+s4u_x509_cert_add_workload_context(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    const unsigned char *plaintext, size_t plaintext_len)
+{
+    ENCRYPTED_WORKLOAD_CONTEXT *envelope = ENCRYPTED_WORKLOAD_CONTEXT_new();
+    WORKLOAD_GCM_PARAMETERS *gcm = WORKLOAD_GCM_PARAMETERS_new();
+    EVP_CIPHER_CTX *cipher = EVP_CIPHER_CTX_new();
+    ASN1_STRING *parameters = NULL;
+    unsigned char nonce[WORKLOAD_GCM_NONCE_LEN];
+    unsigned char *params_der = NULL, *aad = NULL, *der = NULL;
+    unsigned char *encrypted = NULL;
+    int params_len, aad_len, out_len = 0, final_len = 0, len;
+    int ret = -1;
+
+    if (!envelope || !gcm || !cipher ||
+        plaintext_len > WORKLOAD_CONTEXT_MAX_PLAINTEXT)
+        goto done;
+    encrypted = OPENSSL_malloc(plaintext_len + WORKLOAD_GCM_TAG_LEN);
+    parameters = ASN1_STRING_type_new(V_ASN1_SEQUENCE);
+    gcm->icv_len = ASN1_INTEGER_new();
+    if (!encrypted || !parameters || !gcm->icv_len ||
+        RAND_bytes(nonce, sizeof(nonce)) != 1 ||
+        !ASN1_OCTET_STRING_set(gcm->nonce, nonce, sizeof(nonce)) ||
+        !ASN1_INTEGER_set(gcm->icv_len, WORKLOAD_GCM_TAG_LEN))
+        goto done;
+    params_len = i2d_WORKLOAD_GCM_PARAMETERS(gcm, &params_der);
+    if (params_len <= 0 || !ASN1_STRING_set(parameters, params_der, params_len) ||
+        !ASN1_INTEGER_set(envelope->version, 0))
+        goto done;
+    if (!X509_ALGOR_set0(envelope->algorithm, OBJ_nid2obj(NID_aes_256_gcm),
+                          V_ASN1_SEQUENCE, parameters))
+        goto done;
+    parameters = NULL; /* owned by envelope */
+    aad_len = encode_workload_context_aad(cert, envelope, &aad);
+    if (aad_len <= 0 ||
+        EVP_EncryptInit_ex(cipher, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_IVLEN,
+                             WORKLOAD_GCM_NONCE_LEN, NULL) != 1 ||
+        EVP_EncryptInit_ex(cipher, NULL, NULL, key, nonce) != 1 ||
+        EVP_EncryptUpdate(cipher, NULL, &out_len, aad, aad_len) != 1)
+        goto done;
+    out_len = 0;
+    if (plaintext_len &&
+        EVP_EncryptUpdate(cipher, encrypted, &out_len,
+                            plaintext, (int)plaintext_len) != 1)
+        goto done;
+    if (EVP_EncryptFinal_ex(cipher, encrypted + out_len, &final_len) != 1 ||
+        out_len + final_len != (int)plaintext_len ||
+        EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_GET_TAG, WORKLOAD_GCM_TAG_LEN,
+                             encrypted + plaintext_len) != 1 ||
+        !ASN1_OCTET_STRING_set(envelope->encrypted_data, encrypted,
+                                plaintext_len + WORKLOAD_GCM_TAG_LEN))
+        goto done;
+    len = i2d_ENCRYPTED_WORKLOAD_CONTEXT(envelope, &der);
+    if (len > 0)
+        ret = add_raw_extension(cert, OID_WORKLOAD_IDENTITY_CONTEXT, 0, der, len);
+done:
+    OPENSSL_free(encrypted);
+    OPENSSL_free(params_der);
+    OPENSSL_free(aad);
+    OPENSSL_free(der);
+    ASN1_STRING_free(parameters);
+    EVP_CIPHER_CTX_free(cipher);
+    WORKLOAD_GCM_PARAMETERS_free(gcm);
+    ENCRYPTED_WORKLOAD_CONTEXT_free(envelope);
     return ret;
 }
 

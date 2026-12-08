@@ -95,8 +95,8 @@ static void mock_wi_uid(struct ipadb_e_data *ied, struct berval **values)
 }
 
 /*
- * WI certificates carry a service issuer binding and an ephemeral subject key,
- * with no authentication context. The service's registered key is DER SPKI.
+ * WI certificates carry an issuer binding, an ephemeral subject key, and
+ * encrypted empty context. The service's registered key is DER SPKI.
  * Returns malloc'd DER and its length, or NULL on failure.
  */
 static unsigned char *
@@ -111,6 +111,7 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
     X509 *cert = NULL;
     unsigned char *cert_der = NULL;
     char *principal = NULL;
+    unsigned char encryption_key[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
 
     *cert_der_len_out = 0;
 
@@ -136,17 +137,179 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
         goto done;
     }
 
+    if (derive_encryption_key(ikm, ikm_len, principal, enctype, kvno,
+                               encryption_key) != 0 ||
+        s4u_x509_cert_add_workload_context(
+            cert, encryption_key, NULL, 0) != 0)
+        goto done;
+
     cert_der = s4u_x509_cert_sign_and_encode(cert, derived_key, fips_mode,
                                              cert_der_len_out);
 
 done:
+    OPENSSL_cleanse(encryption_key, sizeof(encryption_key));
     free(principal);
     EVP_PKEY_free(derived_key);
     X509_free(cert);
     return cert_der;
 }
 
-static void run_workload_identity_pipeline(const char *service, int fips_mode)
+enum workload_context_mutation {
+    WI_CONTEXT_VALID,
+    WI_CONTEXT_MISSING,
+    WI_CONTEXT_DUPLICATE,
+    WI_CONTEXT_VERSION,
+    WI_CONTEXT_ALGORITHM,
+    WI_CONTEXT_NO_PARAMETERS,
+    WI_CONTEXT_NONCE,
+    WI_CONTEXT_SHORT_NONCE,
+    WI_CONTEXT_TAG_LENGTH,
+    WI_CONTEXT_DEFAULT_TAG_LENGTH,
+    WI_CONTEXT_TAG,
+    WI_CONTEXT_SHORT_TAG,
+    WI_CONTEXT_CIPHERTEXT,
+    WI_CONTEXT_OVERSIZED,
+    WI_CONTEXT_TRAILING,
+    WI_CONTEXT_NON_DER,
+    WI_CONTEXT_MALFORMED,
+    WI_CONTEXT_SERIAL,
+    WI_CONTEXT_SUBJECT,
+    WI_CONTEXT_VALIDITY,
+    WI_CONTEXT_SAN,
+    WI_CONTEXT_MUTATION_END,
+};
+
+static void
+mutate_workload_context(X509 *cert, enum workload_context_mutation mutation)
+{
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
+    int idx = X509_get_ext_by_OBJ(cert, oid, -1);
+    const X509_EXTENSION *extension = X509_get_ext(cert, idx);
+    ASN1_OCTET_STRING *value =
+        (ASN1_OCTET_STRING *)X509_EXTENSION_get_data(extension);
+    const unsigned char *p = ASN1_STRING_get0_data(value);
+    ENCRYPTED_WORKLOAD_CONTEXT *envelope =
+        d2i_ENCRYPTED_WORKLOAD_CONTEXT(NULL, &p, ASN1_STRING_length(value));
+    unsigned char *der = NULL;
+    int len;
+
+    assert_non_null(envelope);
+    ASN1_OBJECT_free(oid);
+    switch (mutation) {
+    case WI_CONTEXT_MISSING:
+        X509_EXTENSION_free(X509_delete_ext(cert, idx));
+        break;
+    case WI_CONTEXT_DUPLICATE:
+        assert_int_equal(X509_add_ext(cert, extension, -1), 1);
+        break;
+    case WI_CONTEXT_SERIAL:
+        assert_int_equal(ASN1_INTEGER_set(X509_get_serialNumber(cert), 2), 1);
+        break;
+    case WI_CONTEXT_SUBJECT:
+        assert_int_equal(set_cert_name(cert, false, "mallory"), 1);
+        break;
+    case WI_CONTEXT_VALIDITY:
+        assert_non_null(X509_gmtime_adj(X509_getm_notAfter(cert), 7200));
+        break;
+    case WI_CONTEXT_SAN: {
+        krb5_data user = { .data = "alice", .length = 5 };
+        add_pkinit_san(cert, "EXAMPLE.COM", &user, 1);
+        break;
+    }
+    default:
+        if (mutation == WI_CONTEXT_VERSION) {
+            assert_int_equal(ASN1_INTEGER_set(envelope->version, 1), 1);
+        } else if (mutation == WI_CONTEXT_ALGORITHM) {
+            ASN1_OBJECT_free(envelope->algorithm->algorithm);
+            envelope->algorithm->algorithm =
+                OBJ_dup(OBJ_nid2obj(NID_aes_128_gcm));
+        } else if (mutation == WI_CONTEXT_NO_PARAMETERS) {
+            assert_int_equal(X509_ALGOR_set0(
+                envelope->algorithm, OBJ_nid2obj(NID_aes_256_gcm),
+                V_ASN1_NULL, NULL), 1);
+        } else if (mutation >= WI_CONTEXT_NONCE &&
+                   mutation <= WI_CONTEXT_DEFAULT_TAG_LENGTH) {
+            ASN1_STRING *params = envelope->algorithm->parameter->value.sequence;
+            const unsigned char *params_p = ASN1_STRING_get0_data(params);
+            WORKLOAD_GCM_PARAMETERS *gcm = d2i_WORKLOAD_GCM_PARAMETERS(
+                NULL, &params_p, ASN1_STRING_length(params));
+            unsigned char nonce[WORKLOAD_GCM_NONCE_LEN];
+
+            assert_non_null(gcm);
+            memcpy(nonce, ASN1_STRING_get0_data(gcm->nonce), sizeof(nonce));
+            if (mutation == WI_CONTEXT_NONCE) {
+                nonce[0] ^= 1;
+                assert_int_equal(ASN1_OCTET_STRING_set(
+                    gcm->nonce, nonce, sizeof(nonce)), 1);
+            } else if (mutation == WI_CONTEXT_SHORT_NONCE) {
+                assert_int_equal(ASN1_OCTET_STRING_set(
+                    gcm->nonce, nonce, sizeof(nonce) - 1), 1);
+            } else if (mutation == WI_CONTEXT_TAG_LENGTH) {
+                assert_int_equal(ASN1_INTEGER_set(gcm->icv_len, 12), 1);
+            } else {
+                ASN1_INTEGER_free(gcm->icv_len);
+                gcm->icv_len = NULL;
+            }
+            len = i2d_WORKLOAD_GCM_PARAMETERS(gcm, &der);
+            assert_true(len > 0);
+            assert_int_equal(ASN1_STRING_set(params, der, len), 1);
+            OPENSSL_free(der);
+            der = NULL;
+            WORKLOAD_GCM_PARAMETERS_free(gcm);
+        } else if (mutation >= WI_CONTEXT_TAG &&
+                   mutation <= WI_CONTEXT_CIPHERTEXT) {
+            unsigned char data[WORKLOAD_GCM_TAG_LEN + 1] = { 0 };
+            memcpy(data, ASN1_STRING_get0_data(envelope->encrypted_data),
+                     WORKLOAD_GCM_TAG_LEN);
+            len = WORKLOAD_GCM_TAG_LEN;
+            if (mutation == WI_CONTEXT_TAG)
+                data[0] ^= 1;
+            else if (mutation == WI_CONTEXT_SHORT_TAG)
+                len--;
+            else
+                len++;
+            assert_int_equal(ASN1_OCTET_STRING_set(
+                envelope->encrypted_data, data, len), 1);
+        }
+        if (mutation == WI_CONTEXT_OVERSIZED) {
+            size_t size = WORKLOAD_CONTEXT_MAX_PLAINTEXT +
+                          WORKLOAD_GCM_TAG_LEN + 1;
+            unsigned char *data = OPENSSL_zalloc(size);
+
+            assert_non_null(data);
+            assert_int_equal(ASN1_OCTET_STRING_set(
+                envelope->encrypted_data, data, size), 1);
+            OPENSSL_free(data);
+        }
+        len = i2d_ENCRYPTED_WORKLOAD_CONTEXT(envelope, &der);
+        assert_true(len > 0);
+        if (mutation == WI_CONTEXT_TRAILING) {
+            unsigned char *extended = OPENSSL_realloc(der, len + 1);
+            assert_non_null(extended);
+            der = extended;
+            der[len++] = 0;
+        } else if (mutation == WI_CONTEXT_NON_DER) {
+            /* BER permits a long-form length where DER requires short form. */
+            assert_true(len < 128);
+            unsigned char *extended = OPENSSL_realloc(der, len + 1);
+            assert_non_null(extended);
+            der = extended;
+            memmove(der + 3, der + 2, len - 2);
+            der[2] = der[1];
+            der[1] = 0x81;
+            len++;
+        } else if (mutation == WI_CONTEXT_MALFORMED) {
+            der[0] = 0xff;
+        }
+        assert_int_equal(ASN1_OCTET_STRING_set(value, der, len), 1);
+        break;
+    }
+    OPENSSL_free(der);
+    ENCRYPTED_WORKLOAD_CONTEXT_free(envelope);
+}
+
+static void run_workload_identity_pipeline(
+    const char *service, int fips_mode, enum workload_context_mutation mutation)
 {
     unsigned char ikm[32];
     const char *hostname = "testhost.example.com";
@@ -179,6 +342,26 @@ static void run_workload_identity_pipeline(const char *service, int fips_mode)
         service_key, fips_mode, &cert_der_len);
     assert_non_null(cert_der);
     assert_true(cert_der_len > 0);
+
+    if (mutation != WI_CONTEXT_VALID) {
+        const unsigned char *p = cert_der;
+        X509 *cert = d2i_X509(NULL, &p, cert_der_len);
+        EVP_PKEY *signing = NULL;
+
+        assert_non_null(cert);
+        mutate_workload_context(cert, mutation);
+        assert_int_equal(derive_attestation_key(
+            ikm, sizeof(ikm), "workload_identity-attestation-v1",
+            hostname, realm, kvno, fips_mode, &signing), 0);
+        free(cert_der);
+        cert_der = s4u_x509_cert_sign_and_encode(
+            cert, signing, fips_mode, &cert_der_len);
+        assert_non_null(cert_der);
+        /* Re-sign to ensure rejection is not merely an outer-signature error. */
+        assert_int_equal(X509_verify(cert, signing), 1);
+        EVP_PKEY_free(signing);
+        X509_free(cert);
+    }
 
     spki_len = i2d_PUBKEY(service_key, &service_spki_der);
     assert_true(spki_len > 0);
@@ -242,18 +425,24 @@ static void run_workload_identity_pipeline(const char *service, int fips_mode)
     will_return(ipadb_get_context, &g_fake_ctx);
     will_return(ipadb_get_principal, &service_entry);
     will_return(krb5_dbe_decrypt_key_data, &test_keyblock);
-    will_return(ipadb_get_principal, &user_entry);
-
     struct berval uid = { .bv_len = 6, .bv_val = "123456" };
     struct berval *uid_values[] = { &uid, NULL };
 
-    mock_wi_uid(&user_ied, uid_values);
+    if (mutation == WI_CONTEXT_VALID) {
+        will_return(ipadb_get_principal, &user_entry);
+        mock_wi_uid(&user_ied, uid_values);
+    }
 
     krb5_data cert_data = { 0, (unsigned int)cert_der_len, (char *)cert_der };
     krb5_error_code ret = ipadb_get_s4u_x509_principal_impl(
         kctx, &cert_data, hint_princ, KRB5_KDB_FLAG_CLIENT,
         &entry_out, fips_mode);
 
+    if (mutation != WI_CONTEXT_VALID) {
+        assert_int_not_equal(ret, 0);
+        assert_null(entry_out);
+        goto cleanup;
+    }
     assert_int_equal(ret, 0);
     assert_ptr_equal(entry_out, &user_entry);
     assert_true(ipadb_is_workload_identity_principal(kctx, entry_out->princ));
@@ -275,6 +464,7 @@ static void run_workload_identity_pipeline(const char *service, int fips_mode)
     /* A fresh SSH attestation must retain this exact issued principal. */
     s4u_x509_test_ssh_reuse(entry_out->princ, fips_mode);
 
+cleanup:
     OPENSSL_free(service_spki_der);
     free(cert_der);
     EVP_PKEY_free(service_key);
@@ -287,28 +477,136 @@ static void test_workload_identity_mcp(void **state)
 {
     (void)state;
 
-    run_workload_identity_pipeline("mcp", 0);
+    run_workload_identity_pipeline("mcp", 0, WI_CONTEXT_VALID);
 }
 
 static void test_workload_identity_http(void **state)
 {
     (void)state;
 
-    run_workload_identity_pipeline("HTTP", 0);
+    run_workload_identity_pipeline("HTTP", 0, WI_CONTEXT_VALID);
 }
 
 static void test_workload_identity_httpd(void **state)
 {
     (void)state;
 
-    run_workload_identity_pipeline("httpd", 0);
+    run_workload_identity_pipeline("httpd", 0, WI_CONTEXT_VALID);
 }
 
 static void test_workload_identity_fips(void **state)
 {
     (void)state;
 
-    run_workload_identity_pipeline("mcp", 1);
+    run_workload_identity_pipeline("mcp", 1, WI_CONTEXT_VALID);
+}
+
+static void test_workload_identity_invalid_context(void **state)
+{
+    (void)state;
+    for (int mutation = WI_CONTEXT_MISSING;
+         mutation < WI_CONTEXT_MUTATION_END; mutation++) {
+        run_workload_identity_pipeline("mcp", 0, mutation);
+        run_workload_identity_pipeline("mcp", 1, mutation);
+    }
+}
+
+static void test_workload_context_vector(void **state)
+{
+    static const char envelope_hex[] =
+        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "020110041082c5e466eb09ff0316460030b9b17f90";
+    static const char aad_hex[] =
+        "3065020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "020110040762696e64696e670201073020170d3330303130313030303030305a180f"
+        "32303530303130313030303030305a3010310e300c06035504290c05616c6963650400";
+    X509 *cert = X509_new();
+    unsigned char ikm[32], key[WORKLOAD_ENCRYPTION_KEY_LEN];
+    long envelope_len, expected_aad_len;
+    unsigned char *der = OPENSSL_hexstr2buf(envelope_hex, &envelope_len);
+    unsigned char *expected_aad = OPENSSL_hexstr2buf(aad_hex, &expected_aad_len);
+    unsigned char *aad = NULL;
+    const unsigned char *p = der;
+    ENCRYPTED_WORKLOAD_CONTEXT *envelope = NULL;
+    WORKLOAD_IDENTITY_CONTEXT *context = NULL;
+    const struct ipa_s4u_cert_handler *handler = find_handler("workload_identity");
+
+    (void)state;
+    assert_non_null(cert);
+    assert_non_null(der);
+    assert_non_null(expected_aad);
+    assert_int_equal(ASN1_INTEGER_set(X509_get_serialNumber(cert), 7), 1);
+    assert_int_equal(ASN1_TIME_set_string(
+        X509_getm_notBefore(cert), "300101000000Z"), 1);
+    assert_int_equal(ASN1_TIME_set_string(
+        X509_getm_notAfter(cert), "20500101000000Z"), 1);
+    assert_int_equal(set_cert_name(cert, false, "alice"), 1);
+    assert_int_equal(add_raw_extension(
+        cert, OID_KERBEROS_SERVICE_ISSUER_BINDING, 0,
+        (const unsigned char *)"binding", 7), 0);
+    assert_int_equal(add_raw_extension(
+        cert, OID_WORKLOAD_IDENTITY_CONTEXT, 0, der, envelope_len), 0);
+    envelope = d2i_ENCRYPTED_WORKLOAD_CONTEXT(NULL, &p, envelope_len);
+    assert_non_null(envelope);
+    assert_int_equal(encode_workload_context_aad(cert, envelope, &aad),
+                     expected_aad_len);
+    assert_memory_equal(aad, expected_aad, expected_aad_len);
+    memset(ikm, 'K', sizeof(ikm));
+    assert_int_equal(derive_encryption_key(
+        ikm, sizeof(ikm), "mcp/mcp.example.com@EXAMPLE.COM", 18, 1, key), 0);
+    assert_int_equal(decrypt_workload_identity_context(cert, key, &context), 0);
+    assert_non_null(context);
+    assert_int_equal(context->version, 0);
+    handler->free_context(context);
+    context = NULL;
+
+    key[0] ^= 1;
+    assert_int_not_equal(decrypt_workload_identity_context(cert, key, &context), 0);
+    assert_null(context);
+    key[0] ^= 1;
+
+    /* Python's second vector includes the PKINIT SAN used by the real
+     * workload builder, not just the legacy Subject-name fallback. */
+    const char san_envelope_hex[] =
+        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100410650080be8d7179854f7f077b1564e520";
+    krb5_data user = { .data = "alice", .length = 5 };
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
+    int idx = X509_get_ext_by_OBJ(cert, oid, -1);
+
+    add_pkinit_san(cert, "EXAMPLE.COM", &user, 1);
+    X509_EXTENSION_free(X509_delete_ext(cert, idx));
+    OPENSSL_free(der);
+    der = OPENSSL_hexstr2buf(san_envelope_hex, &envelope_len);
+    assert_non_null(der);
+    assert_int_equal(add_raw_extension(
+        cert, OID_WORKLOAD_IDENTITY_CONTEXT, 0, der, envelope_len), 0);
+    assert_int_equal(decrypt_workload_identity_context(cert, key, &context), 0);
+    handler->free_context(context);
+    context = NULL;
+
+    /* Non-empty authenticated plaintext is not silently accepted before
+     * the workload field schema and its validation have been implemented. */
+    unsigned char *plaintext = OPENSSL_zalloc(WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    assert_non_null(plaintext);
+    const size_t lengths[] = { 1, WORKLOAD_CONTEXT_MAX_PLAINTEXT };
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        idx = X509_get_ext_by_OBJ(cert, oid, -1);
+        X509_EXTENSION_free(X509_delete_ext(cert, idx));
+        assert_int_equal(s4u_x509_cert_add_workload_context(
+            cert, key, plaintext, lengths[i]), 0);
+        assert_int_not_equal(decrypt_workload_identity_context(
+            cert, key, &context), 0);
+        assert_null(context);
+    }
+    ASN1_OBJECT_free(oid);
+    OPENSSL_clear_free(plaintext, WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_free(aad);
+    OPENSSL_free(expected_aad);
+    OPENSSL_free(der);
+    ENCRYPTED_WORKLOAD_CONTEXT_free(envelope);
+    X509_free(cert);
 }
 
 static void test_workload_identity_mismatch(void **state)
@@ -376,12 +674,21 @@ static void test_workload_identity_user_not_found(void **state)
     const struct ipa_s4u_cert_handler *handler =
         find_handler("workload_identity");
     X509 *cert = X509_new();
+    WORKLOAD_IDENTITY_CONTEXT context = { 0 };
 
     assert_non_null(cert);
     assert_int_equal(set_cert_name(cert, false, "alice"), 1);
     assert_int_equal(krb5_init_context(&kctx), 0);
     assert_int_equal(krb5_build_principal(kctx, &hint, 11U, "EXAMPLE.COM",
                                           (char *)NULL), 0);
+
+    /* The issuance callback must not accept a missing parsed context even
+     * when invoked separately from the certificate-processing pipeline. */
+    assert_int_equal(handler->verify_context(kctx, handler, cert, hint,
+                                             KRB5_KDB_FLAG_CLIENT,
+                                             NULL, &entry_out),
+                      KRB5KDC_ERR_PREAUTH_FAILED);
+    assert_null(entry_out);
 
     will_return(ipadb_get_principal, NULL);
 
@@ -390,7 +697,7 @@ static void test_workload_identity_user_not_found(void **state)
 
     assert_int_equal(handler->verify_context(kctx, handler, cert, hint,
                                              KRB5_KDB_FLAG_CLIENT,
-                                             NULL, &entry_out),
+                                             &context, &entry_out),
                      KRB5_KDB_NOENTRY);
     assert_null(entry_out);
 
@@ -1592,6 +1899,8 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_workload_identity_http),
         cmocka_unit_test(test_workload_identity_httpd),
         cmocka_unit_test(test_workload_identity_fips),
+        cmocka_unit_test(test_workload_identity_invalid_context),
+        cmocka_unit_test(test_workload_context_vector),
         cmocka_unit_test(test_workload_identity_mismatch),
         cmocka_unit_test(test_workload_identity_named_hint),
         cmocka_unit_test(test_workload_identity_user_not_found),

@@ -88,7 +88,11 @@ int s4u_x509_cert_add_issuer_binding(X509 *cert,
                                      const char *service_type,
                                      const char *principal,
                                      krb5_enctype enctype, uint32_t kvno,
-                                     const char *binding_label, int fips_mode);
+                                      const char *binding_label, int fips_mode);
+
+int s4u_x509_cert_add_workload_context(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    const unsigned char *plaintext, size_t plaintext_len);
 
 /* Borrow cert/key; return a malloc'd DER buffer, or NULL with length zero. */
 unsigned char *s4u_x509_cert_sign_and_encode(X509 *cert, EVP_PKEY *key,

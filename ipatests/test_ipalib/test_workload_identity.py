@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ipalib import workload_identity as wi
 from ipalib.x509_attestation import KeytabEntry
+from ipalib.x509_attestation.asn1 import OID_WORKLOAD_IDENTITY_CONTEXT
 from ipalib.x509_attestation.cert import (
     build_workload_identity_attestation_cert,
 )
@@ -343,6 +344,10 @@ def test_public_key_sources(acquisition, tmp_path, source):
         cert = x509.load_der_x509_certificate(state.name.call_args.args[0])
         issuer = cert.issuer.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
         assert issuer[0].value == SERVICE
+        context = cert.extensions.get_extension_for_oid(
+            x509.ObjectIdentifier(OID_WORKLOAD_IDENTITY_CONTEXT),
+        )
+        assert context.value.value
 
     assert_clean(state)
 

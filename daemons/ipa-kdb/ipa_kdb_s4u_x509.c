@@ -89,6 +89,52 @@ ASN1_SEQUENCE(OIDC_AUTHN_CONTEXT) = {
 
 IMPLEMENT_ASN1_FUNCTIONS(OIDC_AUTHN_CONTEXT)
 
+ASN1_SEQUENCE(WORKLOAD_GCM_PARAMETERS) = {
+    ASN1_SIMPLE(WORKLOAD_GCM_PARAMETERS, nonce, ASN1_OCTET_STRING),
+    /* RFC 5084 defaults to 12 bytes if absent; our profile requires 16. */
+    ASN1_OPT(WORKLOAD_GCM_PARAMETERS, icv_len, ASN1_INTEGER),
+} ASN1_SEQUENCE_END(WORKLOAD_GCM_PARAMETERS)
+
+IMPLEMENT_ASN1_FUNCTIONS(WORKLOAD_GCM_PARAMETERS)
+
+ASN1_SEQUENCE(ENCRYPTED_WORKLOAD_CONTEXT) = {
+    ASN1_SIMPLE(ENCRYPTED_WORKLOAD_CONTEXT, version, ASN1_INTEGER),
+    ASN1_SIMPLE(ENCRYPTED_WORKLOAD_CONTEXT, algorithm, X509_ALGOR),
+    ASN1_SIMPLE(ENCRYPTED_WORKLOAD_CONTEXT, encrypted_data, ASN1_OCTET_STRING),
+} ASN1_SEQUENCE_END(ENCRYPTED_WORKLOAD_CONTEXT)
+
+IMPLEMENT_ASN1_FUNCTIONS(ENCRYPTED_WORKLOAD_CONTEXT)
+
+typedef struct {
+    ASN1_TIME *not_before;
+    ASN1_TIME *not_after;
+} WORKLOAD_CONTEXT_VALIDITY;
+
+ASN1_SEQUENCE(WORKLOAD_CONTEXT_VALIDITY) = {
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_VALIDITY, not_before, ASN1_TIME),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_VALIDITY, not_after, ASN1_TIME),
+} static_ASN1_SEQUENCE_END(WORKLOAD_CONTEXT_VALIDITY)
+
+typedef struct {
+    ASN1_INTEGER *version;
+    X509_ALGOR *algorithm;
+    ASN1_OCTET_STRING *issuer_binding;
+    ASN1_INTEGER *serial;
+    WORKLOAD_CONTEXT_VALIDITY *validity;
+    X509_NAME *subject;
+    ASN1_OCTET_STRING *san;
+} WORKLOAD_CONTEXT_AAD;
+
+ASN1_SEQUENCE(WORKLOAD_CONTEXT_AAD) = {
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, version, ASN1_INTEGER),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, algorithm, X509_ALGOR),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, issuer_binding, ASN1_OCTET_STRING),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, serial, ASN1_INTEGER),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, validity, WORKLOAD_CONTEXT_VALIDITY),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, subject, X509_NAME),
+    ASN1_SIMPLE(WORKLOAD_CONTEXT_AAD, san, ASN1_OCTET_STRING),
+} static_ASN1_SEQUENCE_END(WORKLOAD_CONTEXT_AAD)
+
 /* ------------------------------------------------------------------ *
  * id-pkinit-san (1.3.6.1.5.2.2) PKINIT Subject Alternative Name     *
  *                                                                      *
@@ -270,6 +316,187 @@ static int cert_get_extension(const X509 *cert, const char *oid_str,
     *data_out = ASN1_STRING_get0_data(val);
     *len_out  = (size_t)ASN1_STRING_length(val);
     return 0;
+}
+
+/* Strict lookup for the encrypted context and its authenticated metadata. */
+static const ASN1_OCTET_STRING *
+cert_get_unique_extension(X509 *cert, const char *oid)
+{
+    ASN1_OBJECT *obj = OBJ_txt2obj(oid, 1);
+    int idx;
+
+    if (!obj)
+        return NULL;
+    idx = X509_get_ext_by_OBJ(cert, obj, -1);
+    if (idx >= 0 && X509_get_ext_by_OBJ(cert, obj, idx) >= 0)
+        idx = -1;
+    ASN1_OBJECT_free(obj);
+    return idx < 0 ? NULL : X509_EXTENSION_get_data(X509_get_ext(cert, idx));
+}
+
+int
+encode_workload_context_aad(X509 *cert, ENCRYPTED_WORKLOAD_CONTEXT *envelope,
+                            unsigned char **out)
+{
+    const ASN1_OCTET_STRING *issuer_binding =
+        cert_get_unique_extension(cert, OID_KERBEROS_SERVICE_ISSUER_BINDING);
+    const ASN1_OCTET_STRING *san =
+        cert_get_unique_extension(cert, "2.5.29.17");
+    ASN1_OCTET_STRING *empty_san = NULL;
+    int len = -1;
+
+    *out = NULL;
+    if (!issuer_binding)
+        return -1;
+    if (!san) {
+        /* A missing SAN is supported by the existing Subject-name fallback,
+         * but duplicate SAN extensions must not be mistaken for absence. */
+        if (X509_get_ext_by_NID(cert, NID_subject_alt_name, -1) >= 0)
+            return -1;
+        empty_san = ASN1_OCTET_STRING_new();
+        if (!empty_san)
+            return -1;
+        san = empty_san;
+    }
+    WORKLOAD_CONTEXT_VALIDITY validity = {
+        .not_before = (ASN1_TIME *)X509_get0_notBefore(cert),
+        .not_after = (ASN1_TIME *)X509_get0_notAfter(cert),
+    };
+    WORKLOAD_CONTEXT_AAD aad = {
+        .version = envelope->version,
+        .algorithm = envelope->algorithm,
+        .issuer_binding = (ASN1_OCTET_STRING *)issuer_binding,
+        .serial = X509_get_serialNumber(cert),
+        .validity = &validity,
+        .subject = (X509_NAME *)X509_get_subject_name(cert),
+        .san = (ASN1_OCTET_STRING *)san,
+    };
+    len = ASN1_item_i2d((const ASN1_VALUE *)&aad, out,
+                         ASN1_ITEM_rptr(WORKLOAD_CONTEXT_AAD));
+    ASN1_OCTET_STRING_free(empty_san);
+    return len;
+}
+
+static WORKLOAD_IDENTITY_CONTEXT *
+parse_workload_identity_context(const unsigned char *data, size_t len)
+{
+    /* Version 0 deliberately carries no fields. Do not silently ignore
+     * unknown plaintext: this parser will grow when the schema is defined. */
+    (void)data;
+    if (len != 0)
+        return NULL;
+    return calloc(1, sizeof(WORKLOAD_IDENTITY_CONTEXT));
+}
+
+static void
+free_workload_identity_context(void *context)
+{
+    if (context) {
+        OPENSSL_cleanse(context, sizeof(WORKLOAD_IDENTITY_CONTEXT));
+        free(context);
+    }
+}
+
+krb5_error_code
+decrypt_workload_identity_context(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    WORKLOAD_IDENTITY_CONTEXT **context_out)
+{
+    const ASN1_OCTET_STRING *extension =
+        cert_get_unique_extension(cert, OID_WORKLOAD_IDENTITY_CONTEXT);
+    const ASN1_OBJECT *algorithm = NULL;
+    const void *parameters = NULL;
+    const unsigned char *der, *p, *params_der, *encrypted;
+    ENCRYPTED_WORKLOAD_CONTEXT *envelope = NULL;
+    WORKLOAD_GCM_PARAMETERS *gcm = NULL;
+    EVP_CIPHER_CTX *cipher = NULL;
+    unsigned char *canonical = NULL, *canonical_params = NULL;
+    unsigned char *aad = NULL, *plaintext = NULL;
+    int len, canonical_len, params_len, params_type, ciphertext_len;
+    int aad_len, out_len = 0, final_len = 0;
+    size_t plaintext_size = 0;
+    krb5_error_code ret = KRB5KDC_ERR_PREAUTH_FAILED;
+
+    *context_out = NULL;
+    if (!extension)
+        goto done;
+    len = ASN1_STRING_length(extension);
+    if (len <= 0 || len > WORKLOAD_CONTEXT_MAX_PLAINTEXT + 256)
+        goto done;
+    der = ASN1_STRING_get0_data(extension);
+    p = der;
+    envelope = d2i_ENCRYPTED_WORKLOAD_CONTEXT(NULL, &p, len);
+    if (!envelope || p != der + len ||
+        ASN1_INTEGER_get(envelope->version) != 0)
+        goto done;
+    canonical_len = i2d_ENCRYPTED_WORKLOAD_CONTEXT(envelope, &canonical);
+    if (canonical_len != len || memcmp(der, canonical, len) != 0)
+        goto done;
+    X509_ALGOR_get0(&algorithm, &params_type, &parameters, envelope->algorithm);
+    if (OBJ_obj2nid(algorithm) != NID_aes_256_gcm ||
+        params_type != V_ASN1_SEQUENCE || !parameters)
+        goto done;
+    params_len = ASN1_STRING_length(parameters);
+    params_der = ASN1_STRING_get0_data(parameters);
+    p = params_der;
+    gcm = d2i_WORKLOAD_GCM_PARAMETERS(NULL, &p, params_len);
+    if (!gcm || p != params_der + params_len || !gcm->icv_len ||
+        ASN1_INTEGER_get(gcm->icv_len) != WORKLOAD_GCM_TAG_LEN ||
+        ASN1_STRING_length(gcm->nonce) != WORKLOAD_GCM_NONCE_LEN)
+        goto done;
+    canonical_len = i2d_WORKLOAD_GCM_PARAMETERS(gcm, &canonical_params);
+    if (canonical_len != params_len ||
+        memcmp(params_der, canonical_params, params_len) != 0)
+        goto done;
+
+    len = ASN1_STRING_length(envelope->encrypted_data);
+    if (len < WORKLOAD_GCM_TAG_LEN ||
+        len > WORKLOAD_CONTEXT_MAX_PLAINTEXT + WORKLOAD_GCM_TAG_LEN)
+        goto done;
+    ciphertext_len = len - WORKLOAD_GCM_TAG_LEN;
+    encrypted = ASN1_STRING_get0_data(envelope->encrypted_data);
+    aad_len = encode_workload_context_aad(cert, envelope, &aad);
+    if (aad_len <= 0)
+        goto done;
+    /* Allocate even for empty plaintext: GCM finalization still needs a
+     * writable buffer, and authentication must never be skipped. */
+    plaintext_size = ciphertext_len ? (size_t)ciphertext_len : 1;
+    plaintext = OPENSSL_zalloc(plaintext_size);
+    cipher = EVP_CIPHER_CTX_new();
+    if (!plaintext || !cipher) {
+        ret = ENOMEM;
+        goto done;
+    }
+    if (EVP_DecryptInit_ex(cipher, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_IVLEN,
+                             WORKLOAD_GCM_NONCE_LEN, NULL) != 1 ||
+        EVP_DecryptInit_ex(cipher, NULL, NULL, key,
+                            ASN1_STRING_get0_data(gcm->nonce)) != 1 ||
+        EVP_DecryptUpdate(cipher, NULL, &out_len, aad, aad_len) != 1)
+        goto done;
+    out_len = 0;
+    if (ciphertext_len &&
+        EVP_DecryptUpdate(cipher, plaintext, &out_len,
+                            encrypted, ciphertext_len) != 1)
+        goto done;
+    if (EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_TAG, WORKLOAD_GCM_TAG_LEN,
+                             (void *)(encrypted + ciphertext_len)) != 1 ||
+        EVP_DecryptFinal_ex(cipher, plaintext + out_len, &final_len) != 1 ||
+        out_len + final_len != ciphertext_len)
+        goto done;
+
+    *context_out = parse_workload_identity_context(plaintext, ciphertext_len);
+    if (*context_out)
+        ret = 0;
+done:
+    OPENSSL_clear_free(plaintext, plaintext_size);
+    OPENSSL_free(aad);
+    OPENSSL_free(canonical);
+    OPENSSL_free(canonical_params);
+    EVP_CIPHER_CTX_free(cipher);
+    WORKLOAD_GCM_PARAMETERS_free(gcm);
+    ENCRYPTED_WORKLOAD_CONTEXT_free(envelope);
+    return ret;
 }
 
 static int cert_time_cmp(const ASN1_TIME *value, time_t now)
@@ -993,8 +1220,11 @@ static const struct ipa_s4u_cert_handler s4u_handlers[] = {
         .key_store        = S4U_KEY_STORE_ATTESTATION,
         .hkdf_salt        = "workload_identity-attestation-v1",
         .binding_label    = "workload_identity-attestation-binding-v1",
+        .context_ext_oid  = OID_WORKLOAD_IDENTITY_CONTEXT,
+        .encrypted_context = true,
         .ldap_pubkey_attr = "ipaKrbServiceAttestationKey",
         .parse_pubkey     = parse_der_spki_pubkey,
+        .free_context     = free_workload_identity_context,
         .verify_context   = workload_identity_s4u_verify_context,
     },
 };
@@ -1670,7 +1900,6 @@ workload_identity_s4u_verify_context(
     krb5_error_code ret;
 
     (void)h;
-    (void)svc_context;
 
     /*
      * MIT adopts the returned principal only when the S4U request has no
@@ -1680,6 +1909,10 @@ workload_identity_s4u_verify_context(
     if (hint_princ->length != 0) {
         return KRB5KDC_ERR_CLIENT_NAME_MISMATCH;
     }
+
+    const WORKLOAD_IDENTITY_CONTEXT *context = svc_context;
+    if (!context || context->version != 0)
+        return KRB5KDC_ERR_PREAUTH_FAILED;
 
     ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
                                &user_entry, &ied);
@@ -1769,6 +2002,7 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
     krb5_db_entry                     *host_entry = NULL;
     krb5_principal                     host_princ = NULL;
     EVP_PKEY                          *derived_key = NULL;
+    unsigned char encryption_key[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
     const char                        *stype = NULL; /* service type, owned by ib */
 
     *entry_out = NULL;
@@ -2020,6 +2254,12 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
                                           hostname, realm_str,
                                           (uint32_t)kvno,
                                           fips_mode, &derived_key);
+            if (!ret && h->encrypted_context) {
+                ret = derive_encryption_key(
+                    keyblock.contents, (size_t)keyblock.length,
+                    principal_str, (krb5_enctype)enctype, (uint32_t)kvno,
+                    encryption_key);
+            }
             krb5_free_keyblock_contents(kcontext, &keyblock);
 
             if (ret) {
@@ -2168,9 +2408,19 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
         goto done;
     }
 
-    /* Parse service context extension (advisory; failures do not abort).
-     * Only attempted when the handler registers a context OID and parser. */
-    if (h->context_ext_oid && h->parse_context) {
+    /* Workload context is required and authenticated, unlike the advisory
+     * authentication details used by the existing SSH and OIDC handlers. */
+    if (h->encrypted_context) {
+        WORKLOAD_IDENTITY_CONTEXT *context = NULL;
+
+        ret = decrypt_workload_identity_context(cert, encryption_key, &context);
+        if (ret) {
+            krb5_klog_syslog(LOG_ERR,
+                             "S4U X.509: invalid encrypted workload context");
+            goto done;
+        }
+        svc_ctx = context;
+    } else if (h->context_ext_oid && h->parse_context) {
         const unsigned char *ext_data = NULL;
         size_t ext_len = 0;
         if (cert_get_extension(cert, h->context_ext_oid,
@@ -2274,6 +2524,7 @@ done:
         h->free_context(svc_ctx);
     X509_free(cert);
     EVP_PKEY_free(derived_key);
+    OPENSSL_cleanse(encryption_key, sizeof(encryption_key));
     krb5_free_principal(kcontext, host_princ);
     if (host_entry)
         ipadb_free_principal(kcontext, host_entry);

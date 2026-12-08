@@ -15,6 +15,7 @@ Provides a shared builder (_build_cert_core) and four public entry points:
 Design: doc/designs/krb-s4u-x509-assertion.md
 """
 
+import os
 from datetime import datetime, timezone, timedelta
 
 from cryptography import x509
@@ -26,14 +27,18 @@ from ipapython.kerberos import parse_principal
 from .asn1 import (
     OID_KERBEROS_SERVICE_ISSUER_BINDING,
     OID_SSH_AUTHN_CONTEXT, OID_OIDC_AUTHN_CONTEXT,
+    OID_WORKLOAD_IDENTITY_CONTEXT, WORKLOAD_GCM_NONCE_LEN,
     OID_PKINIT_SAN, OID_PKINIT_KP_CLIENTAUTH,
     encode_issuer_binding,
     encode_authn_context, encode_oidc_authn_context,
     encode_pkinit_san_value,
+    encode_workload_identity_context, encode_workload_encryption_algorithm,
+    encode_workload_context_aad, encode_encrypted_workload_context,
 )
 from .crypto import (
     derive_signing_key, signing_key_is_fips,
     compute_binding_signature, generate_ephemeral_subject_key,
+    derive_encryption_key, encrypt_workload_context,
 )
 from .keytab import KeytabEntry
 
@@ -51,6 +56,7 @@ def _build_cert_core(
     realm: str | None = None,
     subject_pubkey=None,
     authn_context_ext: tuple[str, bytes] | None = None,
+    workload_context: bytes | None = None,
     cert_lifetime: int = 300,
 ) -> bytes:
     """
@@ -72,6 +78,8 @@ def _build_cert_core(
                        service-specific authentication context extension.
                        Pass None to omit the extension entirely.
     cert_lifetime:     Validity window in seconds (capped at 300).
+    workload_context:  Optional plaintext to encrypt as workload context.
+                       None omits it; b"" encrypts an empty payload.
 
     Returns
     -------
@@ -144,19 +152,26 @@ def _build_cert_core(
     else:
         actual_subject_key = generate_ephemeral_subject_key(fips_mode)
 
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=timezone.utc).replace(microsecond=0)
+    expires = now + timedelta(seconds=cert_lifetime)
+    serial = x509.random_serial_number()
+    subject = x509.Name([x509.NameAttribute(OID_X520_NAME, client.username)])
+    san = x509.SubjectAlternativeName([
+        x509.OtherName(
+            type_id=x509.ObjectIdentifier(OID_PKINIT_SAN),
+            value=encode_pkinit_san_value(client.username, user_realm),
+        ),
+    ])
 
     builder = (
         x509.CertificateBuilder()
-        .serial_number(x509.random_serial_number())
+        .serial_number(serial)
         .not_valid_before(now)
-        .not_valid_after(now + timedelta(seconds=cert_lifetime))
+        .not_valid_after(expires)
         .issuer_name(x509.Name([
             x509.NameAttribute(x509.NameOID.COMMON_NAME, issuer_name),
         ]))
-        .subject_name(x509.Name([
-            x509.NameAttribute(OID_X520_NAME, client.username),
-        ]))
+        .subject_name(subject)
         .public_key(actual_subject_key)
         .add_extension(
             x509.BasicConstraints(ca=False, path_length=None),
@@ -185,12 +200,7 @@ def _build_cert_core(
         )
         .add_extension(
             # id-pkinit-san: critical — KDC identifies the principal by this
-            x509.SubjectAlternativeName([
-                x509.OtherName(
-                    type_id=x509.ObjectIdentifier(OID_PKINIT_SAN),
-                    value=encode_pkinit_san_value(client.username, user_realm),
-                ),
-            ]),
+            san,
             critical=True,
         )
         .add_extension(
@@ -203,6 +213,28 @@ def _build_cert_core(
             critical=False,
         )
     )
+
+    if workload_context is not None:
+        nonce = os.urandom(WORKLOAD_GCM_NONCE_LEN)
+        algorithm = encode_workload_encryption_algorithm(nonce)
+        aad = encode_workload_context_aad(
+            algorithm, issuer_binding_der, serial, now, expires,
+            subject.public_bytes(), san.public_bytes(),
+        )
+        encryption_key = derive_encryption_key(
+            keytab_entry.key, issuer_name, keytab_entry.enctype,
+            keytab_entry.kvno,
+        )
+        encrypted = encrypt_workload_context(
+            encryption_key, workload_context, nonce, aad,
+        )
+        builder = builder.add_extension(
+            x509.UnrecognizedExtension(
+                x509.ObjectIdentifier(OID_WORKLOAD_IDENTITY_CONTEXT),
+                encode_encrypted_workload_context(algorithm, encrypted),
+            ),
+            critical=False,
+        )
 
     if authn_context_ext is not None:
         oid_str, ext_der = authn_context_ext
@@ -352,13 +384,15 @@ def build_workload_identity_attestation_cert(
     Returns
     -------
     DER-encoded X.509 certificate bytes, valid for 300 seconds, with an
-    ephemeral subject public key. No service-specific context is included.
+    ephemeral subject public key and an encrypted, currently empty workload
+    context. Actual workload fields will be added to the context builder.
     """
     return _build_cert_core(
         user=user,
         service_type="workload_identity",
         host_pubkey=service_pubkey,
         keytab_entry=keytab_entry,
+        workload_context=encode_workload_identity_context(),
     )
 
 
