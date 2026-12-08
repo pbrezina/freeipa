@@ -94,6 +94,20 @@ static void mock_wi_uid(struct ipadb_e_data *ied, struct berval **values)
     will_return(ldap_get_values_len, values);
 }
 
+static void replace_workload_context(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    const unsigned char *plaintext, size_t len)
+{
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
+    int idx = X509_get_ext_by_OBJ(cert, oid, -1);
+
+    ASN1_OBJECT_free(oid);
+    if (idx >= 0)
+        X509_EXTENSION_free(X509_delete_ext(cert, idx));
+    assert_int_equal(s4u_x509_cert_add_workload_context(
+        cert, key, plaintext, len), 0);
+}
+
 /*
  * WI certificates carry an issuer binding, an ephemeral subject key, and
  * encrypted token and metadata. The service's registered key is DER SPKI.
@@ -185,6 +199,9 @@ enum workload_context_mutation {
     WI_CONTEXT_SUBJECT,
     WI_CONTEXT_VALIDITY,
     WI_CONTEXT_SAN,
+    WI_CONTEXT_EMPTY_PLAINTEXT,
+    WI_CONTEXT_MISSING_TOKEN,
+    WI_CONTEXT_DUPLICATE_METADATA,
     WI_CONTEXT_MUTATION_END,
 };
 
@@ -360,7 +377,27 @@ static void run_workload_identity_pipeline(
         EVP_PKEY *signing = NULL;
 
         assert_non_null(cert);
-        mutate_workload_context(cert, mutation);
+        if (mutation >= WI_CONTEXT_EMPTY_PLAINTEXT) {
+            unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN];
+            const char *hex = mutation == WI_CONTEXT_MISSING_TOKEN
+                ? "3003020100"
+                : "3018020100040174a010300e"
+                  "30050c016b0c0030050c016b0c00";
+            long len;
+            unsigned char *plaintext = OPENSSL_hexstr2buf(hex, &len);
+
+            assert_non_null(plaintext);
+            assert_int_equal(derive_encryption_key(
+                ikm, sizeof(ikm), "mcp/testhost.example.com@EXAMPLE.COM",
+                enctype, kvno, key), 0);
+            replace_workload_context(
+                cert, key, plaintext,
+                mutation == WI_CONTEXT_EMPTY_PLAINTEXT ? 0 : len);
+            OPENSSL_clear_free(plaintext, len);
+            OPENSSL_cleanse(key, sizeof(key));
+        } else {
+            mutate_workload_context(cert, mutation);
+        }
         assert_int_equal(derive_attestation_key(
             ikm, sizeof(ikm), "workload_identity-attestation-v1",
             hostname, realm, kvno, fips_mode, &signing), 0);
@@ -522,12 +559,142 @@ static void test_workload_identity_invalid_context(void **state)
     }
 }
 
+static void check_workload_plaintext(
+    X509 *cert, const unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN],
+    const unsigned char *plaintext, size_t len, bool valid)
+{
+    WORKLOAD_IDENTITY_CONTEXT *context =
+        decode_workload_identity_context(plaintext, len);
+
+    assert_int_equal(context != NULL, valid);
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
+    context = NULL;
+    replace_workload_context(cert, key, plaintext, len);
+    krb5_error_code ret = decrypt_workload_identity_context(cert, key, &context);
+    if (valid) {
+        assert_int_equal(ret, 0);
+        assert_non_null(context);
+    } else {
+        assert_int_not_equal(ret, 0);
+        assert_null(context);
+    }
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
+}
+
+static void test_workload_plaintext_validation(void **state)
+{
+    static const char *invalid[] = {
+        "3003020100",                       /* Missing token */
+        "30050201000400",                   /* Empty token */
+        "30080201010403616263",             /* Unknown version */
+        "30080201ff0403616263",             /* Negative version */
+        "30080201000403610062",             /* Embedded NUL */
+        "30070201000402c080",               /* Overlong UTF-8 */
+        "30080201000403eda080",             /* UTF-8 surrogate */
+        "30090201000404f4908080",           /* Beyond Unicode */
+        "30070201000402c261",               /* Invalid continuation */
+        "30080201000c03616263",             /* Wrong token tag */
+        "3009020100040361626300",           /* Unknown field */
+        "3008020100040361626300",           /* Trailing data */
+        "3081080201000403616263",           /* Non-DER length */
+        "3009020200000403616263",           /* Non-DER INTEGER */
+        "30120201000403616263a008300630040c000c00", /* Empty key */
+        "3018020100040174a010300e30050c016b0c0030050c016b0c00", /* Duplicate */
+    };
+    unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
+    X509 *cert = s4u_x509_cert_new("issuer", "alice", NULL, 0);
+    WORKLOAD_IDENTITY_CONTEXT *context;
+    unsigned char *der = NULL;
+    long vector_len;
+    unsigned char *vector = OPENSSL_hexstr2buf(
+        "3030020100040c6f70617175652d746f6b656ea01d301b"
+        "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+        &vector_len);
+    int len;
+
+    (void)state;
+    assert_non_null(cert);
+    assert_non_null(vector);
+    assert_int_equal(add_raw_extension(
+        cert, OID_KERBEROS_SERVICE_ISSUER_BINDING, 0,
+        (const unsigned char *)"binding", 7), 0);
+    check_workload_plaintext(cert, key, vector, vector_len, true);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        long size;
+        unsigned char *data = OPENSSL_hexstr2buf(invalid[i], &size);
+
+        assert_non_null(data);
+        check_workload_plaintext(cert, key, data, size, false);
+        OPENSSL_clear_free(data, size);
+    }
+    /* Every partial decode must reject cleanly, including after string
+     * allocation in the token and nested metadata fields. */
+    for (size_t size = 0; size < (size_t)vector_len; size++)
+        check_workload_plaintext(cert, key, vector, size, false);
+
+    context = decode_workload_identity_context(vector, vector_len);
+    assert_non_null(context);
+    WORKLOAD_METADATA_ENTRY *first =
+        sk_WORKLOAD_METADATA_ENTRY_shift(context->metadata);
+    assert_true(sk_WORKLOAD_METADATA_ENTRY_push(context->metadata, first) > 0);
+    len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
+    assert_true(len > 0);
+    check_workload_plaintext(cert, key, der, len, true); /* Unsorted unique keys */
+    OPENSSL_clear_free(der, len);
+    der = NULL;
+
+    WORKLOAD_METADATA_ENTRY *entry =
+        sk_WORKLOAD_METADATA_ENTRY_value(context->metadata, 0);
+    const char *bad_text[] = { "a\0b", "\xed\xa0\x80", "\xf4\x90\x80\x80" };
+    const int sizes[] = { 3, 3, 4 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        assert_int_equal(ASN1_STRING_set(entry->value, bad_text[i], sizes[i]), 1);
+        len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
+        assert_true(len > 0);
+        check_workload_plaintext(cert, key, der, len, false);
+        OPENSSL_clear_free(der, len);
+        der = NULL;
+    }
+    assert_int_equal(ASN1_STRING_set(entry->value, "", 0), 1);
+    assert_int_equal(ASN1_STRING_set(entry->key, "a\0b", 3), 1);
+    len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
+    assert_true(len > 0);
+    check_workload_plaintext(cert, key, der, len, false);
+    OPENSSL_clear_free(der, len);
+    der = NULL;
+    WORKLOAD_METADATA_free(context->metadata);
+    context->metadata = NULL;
+
+    unsigned char *token = OPENSSL_malloc(WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    assert_non_null(token);
+    memset(token, 'x', WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    assert_int_equal(ASN1_STRING_set(context->oauth2_token, token,
+                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 11), 1);
+    len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
+    assert_int_equal(len, WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    check_workload_plaintext(cert, key, der, len, true);
+    OPENSSL_clear_free(der, len);
+    der = NULL;
+    assert_int_equal(ASN1_STRING_set(context->oauth2_token, token,
+                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 10), 1);
+    len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
+    assert_int_equal(len, WORKLOAD_CONTEXT_MAX_PLAINTEXT + 1);
+    assert_null(decode_workload_identity_context(der, len));
+    OPENSSL_clear_free(der, len);
+    OPENSSL_clear_free(token, WORKLOAD_CONTEXT_MAX_PLAINTEXT);
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
+    OPENSSL_clear_free(vector, vector_len);
+    X509_free(cert);
+}
+
 static void test_workload_context_codec(void **state)
 {
     static const char *vectors[] = {
         "3011020100040c6f70617175652d746f6b656e",
         "3030020100040c6f70617175652d746f6b656ea01d301b"
         "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+        "3034020100040b6f70617175652df09f9492a022302030130c04636cc3a9"
+        "0c0b68c3a96c6c6f20f09f8c8d30090c05656d7074790c00",
     };
 
     (void)state;
@@ -535,14 +702,15 @@ static void test_workload_context_codec(void **state)
         long len;
         unsigned char *der = OPENSSL_hexstr2buf(vectors[i], &len);
         WORKLOAD_IDENTITY_CONTEXT *context;
+        const char *token = i == 2 ? "opaque-\xf0\x9f\x94\x92" : "opaque-token";
 
         assert_non_null(der);
         context = decode_workload_identity_context(der, len);
         assert_non_null(context);
         assert_true(workload_identity_context_valid(context));
-        assert_int_equal(ASN1_STRING_length(context->oauth2_token), 12);
+        assert_int_equal(ASN1_STRING_length(context->oauth2_token), strlen(token));
         assert_memory_equal(ASN1_STRING_get0_data(context->oauth2_token),
-                             "opaque-token", 12);
+                             token, strlen(token));
         if (i == 0) {
             assert_null(context->metadata);
         } else {
@@ -550,8 +718,15 @@ static void test_workload_context_codec(void **state)
                 sk_WORKLOAD_METADATA_ENTRY_value(context->metadata, 0);
             assert_int_equal(sk_WORKLOAD_METADATA_ENTRY_num(context->metadata),
                              2);
-            assert_memory_equal(ASN1_STRING_get0_data(entry->key), "agent", 5);
-            assert_memory_equal(ASN1_STRING_get0_data(entry->value), "a=b\nx", 5);
+            const char *key = i == 2 ? "cl\xc3\xa9" : "agent";
+            const char *value = i == 2 ? "h\xc3\xa9llo \xf0\x9f\x8c\x8d"
+                                       : "a=b\nx";
+            assert_int_equal(ASN1_STRING_length(entry->key), strlen(key));
+            assert_int_equal(ASN1_STRING_length(entry->value), strlen(value));
+            assert_memory_equal(ASN1_STRING_get0_data(entry->key),
+                                 key, strlen(key));
+            assert_memory_equal(ASN1_STRING_get0_data(entry->value),
+                                 value, strlen(value));
         }
         WORKLOAD_IDENTITY_CONTEXT_free(context);
         der[0] = 0x31;
@@ -2008,6 +2183,7 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_workload_context_vector),
         cmocka_unit_test(test_workload_metadata),
         cmocka_unit_test(test_workload_context_codec),
+        cmocka_unit_test(test_workload_plaintext_validation),
         cmocka_unit_test(test_workload_identity_mismatch),
         cmocka_unit_test(test_workload_identity_named_hint),
         cmocka_unit_test(test_workload_identity_user_not_found),

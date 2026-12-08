@@ -654,3 +654,74 @@ def test_builder_token_required(acquisition):
             USER, acquisition.public_key, acquisition.entry,
         )
     assert_clean(acquisition)
+
+
+@pytest.mark.parametrize("token,metadata,error", [
+    (None, None, TypeError), ("", None, ValueError),
+    ("secret\0token", None, ValueError),
+    ("Bearer secret", None, ValueError),
+    ("\ud800-secret", None, ValueError),
+    (TOKEN, [("key", "value")], TypeError),
+    (TOKEN, {"": "secret"}, ValueError),
+    (TOKEN, {"key": None}, TypeError),
+    (TOKEN, {"key": "secret\0value"}, ValueError),
+    ("x" * 16384, None, ValueError),
+])
+def test_invalid_context_before_acquisition(
+    acquisition, token, metadata, error,
+):
+    with pytest.raises(error):
+        wi.acquire_kerberos_workload_identity(
+            USER, acquisition.public_key, oauth2_token=token, metadata=metadata,
+        )
+    acquisition.credentials.assert_not_called()
+    acquisition.keytab.assert_not_called()
+    acquisition.builder.assert_not_called()
+    assert_clean(acquisition)
+
+
+def test_metadata_snapshot_and_reference_cleanup(acquisition):
+    state = acquisition
+    metadata = {"agent": "original"}
+    identity = wi.acquire_kerberos_workload_identity(
+        USER, state.public_key, oauth2_token=TOKEN, metadata=metadata,
+    )
+    metadata["agent"] = "changed"
+    metadata["new"] = "not included"
+
+    def import_certificate(*args, **kwargs):
+        assert identity._oauth2_token is None
+        assert identity._metadata is None
+        return Mock()
+
+    state.name.side_effect = import_certificate
+    with identity:
+        state.builder.assert_called_once_with(
+            USER, state.public_key, state.entry,
+            oauth2_token=TOKEN, metadata={"agent": "original"},
+        )
+    assert identity._oauth2_token is None
+    assert identity._metadata is None
+    assert_clean(state)
+
+
+@pytest.mark.parametrize("stage", [
+    "credentials", "keytab", "builder", "name", "impersonate", "store",
+    "release",
+])
+def test_sensitive_references_on_failure(acquisition, stage):
+    state = acquisition
+    target = (state.service.impersonate if stage == "impersonate"
+              else state.workload.store if stage == "store"
+              else getattr(state, stage))
+    target.side_effect = RuntimeError("injected failure")
+    identity = wi.acquire_kerberos_workload_identity(
+        USER, state.public_key, oauth2_token=TOKEN,
+        metadata={"agent": "secret"},
+    )
+    with pytest.raises(RuntimeError, match="injected failure"):
+        with identity:
+            pass
+    assert identity._oauth2_token is None
+    assert identity._metadata is None
+    assert_clean(state)
