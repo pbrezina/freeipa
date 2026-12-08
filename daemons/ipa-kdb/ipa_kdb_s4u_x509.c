@@ -351,6 +351,61 @@ done:
     return ret;
 }
 
+/*
+ * Workload encryption is independent of the signing algorithm. Match
+ * crypto.py: principal_UTF8 || NUL || enctype_be32 || kvno_be32.
+ */
+krb5_error_code
+derive_encryption_key(const unsigned char *ikm, size_t ikm_len,
+                       const char *principal, krb5_enctype enctype,
+                       uint32_t kvno,
+                       unsigned char out[WORKLOAD_ENCRYPTION_KEY_LEN])
+{
+    static const char salt[] = "workload_identity-encryption-v1";
+    unsigned char *info = NULL;
+    uint32_t enctype_be = htonl((uint32_t)enctype);
+    uint32_t kvno_be = htonl(kvno);
+    size_t plen, info_len, key_len;
+    krb5_error_code ret;
+
+    if (!out)
+        return EINVAL;
+    OPENSSL_cleanse(out, WORKLOAD_ENCRYPTION_KEY_LEN);
+    if (!ikm || !principal || !principal[0] || !kvno)
+        return EINVAL;
+    switch (enctype) {
+    case 17:
+    case 19:
+        key_len = 16;
+        break;
+    case 18:
+    case 20:
+        key_len = 32;
+        break;
+    default:
+        return EINVAL;
+    }
+    if (ikm_len != key_len)
+        return EINVAL;
+
+    plen = strlen(principal);
+    if (plen > SIZE_MAX - 9)
+        return EINVAL;
+    info_len = plen + 9;
+    info = malloc(info_len);
+    if (!info)
+        return ENOMEM;
+    memcpy(info, principal, plen + 1);
+    memcpy(info + plen + 1, &enctype_be, 4);
+    memcpy(info + plen + 5, &kvno_be, 4);
+    ret = hkdf_sha256(ikm, ikm_len, salt, sizeof(salt) - 1,
+                      info, info_len, out, WORKLOAD_ENCRYPTION_KEY_LEN);
+    free(info);
+    if (ret)
+        OPENSSL_cleanse(out, WORKLOAD_ENCRYPTION_KEY_LEN);
+    return ret;
+}
+
 /* ------------------------------------------------------------------ *
  * Build the HKDF info field: hostname || '\0' || realm || '\0' || kvno_be32
  * ------------------------------------------------------------------ */

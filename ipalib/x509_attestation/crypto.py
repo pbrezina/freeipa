@@ -42,6 +42,31 @@ P256_ORDER = int.from_bytes(bytes([
 
 SigningKey = Union[ed25519.Ed25519PrivateKey, ec.EllipticCurvePrivateKey]
 
+WORKLOAD_ENCRYPTION_KEY_LEN = 32
+WORKLOAD_ENCRYPTION_SALT = b"workload_identity-encryption-v1"
+
+
+def derive_encryption_key(
+    ikm: bytes, principal: str, enctype: int, kvno: int,
+) -> bytes:
+    """Derive a purpose-separated workload AES-256-GCM key.
+
+    Use the exact escaped issuer principal stored in the certificate binding.
+    Info is principal_UTF8 || NUL || enctype_be32 || kvno_be32. A 16-byte
+    source key is supported, but does not provide 256 bits of entropy.
+    """
+    key_lengths = {17: 16, 18: 32, 19: 16, 20: 32}
+    if (enctype not in key_lengths or len(ikm) != key_lengths[enctype]
+            or not principal or "\0" in principal
+            or not 0 < kvno <= 0xffffffff):
+        raise ValueError("Invalid workload encryption key inputs")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=WORKLOAD_ENCRYPTION_KEY_LEN,
+        salt=WORKLOAD_ENCRYPTION_SALT,
+        info=principal.encode() + b"\0" + struct.pack(">II", enctype, kvno),
+    ).derive(ikm)
+
 
 def _build_hkdf_info(hostname: str, realm: str, kvno: int) -> bytes:
     """HKDF info field: hostname || NUL || realm || NUL || kvno_be32."""

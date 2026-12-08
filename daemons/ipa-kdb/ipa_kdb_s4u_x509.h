@@ -45,6 +45,8 @@
 
 #define OID_PKINIT_SAN "1.3.6.1.5.2.2"
 
+#define WORKLOAD_ENCRYPTION_KEY_LEN 32
+
 /* ------------------------------------------------------------------ *
  * ASN.1 type definitions for the custom X.509 extensions.
  *
@@ -170,6 +172,11 @@ krb5_error_code hkdf_sha256(const unsigned char *ikm, size_t ikm_len,
                             const char *salt, size_t salt_len,
                             const unsigned char *info, size_t info_len,
                             unsigned char *out, size_t out_len);
+
+krb5_error_code derive_encryption_key(
+    const unsigned char *ikm, size_t ikm_len, const char *principal,
+    krb5_enctype enctype, uint32_t kvno,
+    unsigned char out[WORKLOAD_ENCRYPTION_KEY_LEN]);
 
 krb5_error_code derive_attestation_key(const unsigned char *ikm, size_t ikm_len,
                                        const char *hkdf_salt,

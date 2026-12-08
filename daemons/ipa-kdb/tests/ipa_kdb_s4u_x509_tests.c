@@ -282,6 +282,70 @@ static void test_derive_attestation_key_p256(void **state)
     EVP_PKEY_free(pkey_ed);
 }
 
+static void test_derive_encryption_key(void **state)
+{
+    static const char principal[] = "mcp/mcp.example.com@EXAMPLE.COM";
+    static const struct {
+        krb5_enctype enctype;
+        size_t key_len;
+        const char *expected;
+    } vectors[] = {
+        { 17, 16, "ab638cc5bb883d878e704a6b45863ede5"
+                  "f176ba9e6e844b69cb65c47bafb78a9" },
+        { 18, 32, "7d3fdb4981adf99ecd6467231f301afb7"
+                  "d5753c70a7e12f0109f6c8a7898a1d3" },
+        { 19, 16, "8e995cb7368f8b618d6ae1666480a463e"
+                  "ba23cf9a792cb96daba330f2a9f16e5" },
+        { 20, 32, "769e9e0e536d8024f06972cdc099cff57"
+                  "939016b8e2c3f2677865a74737d814b" },
+    };
+    unsigned char ikm[32], key[WORKLOAD_ENCRYPTION_KEY_LEN];
+    unsigned char other[WORKLOAD_ENCRYPTION_KEY_LEN];
+
+    (void)state;
+    memset(ikm, 'K', sizeof(ikm));
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        long expected_len;
+        unsigned char *expected =
+            OPENSSL_hexstr2buf(vectors[i].expected, &expected_len);
+
+        assert_non_null(expected);
+        assert_int_equal(expected_len, sizeof(key));
+        assert_int_equal(derive_encryption_key(
+            ikm, vectors[i].key_len, principal, vectors[i].enctype, 1, key), 0);
+        assert_memory_equal(key, expected, sizeof(key));
+        assert_int_equal(derive_encryption_key(
+            ikm, vectors[i].key_len, principal, vectors[i].enctype, 1, other), 0);
+        assert_memory_equal(key, other, sizeof(key));
+        OPENSSL_free(expected);
+    }
+    assert_int_equal(derive_encryption_key(
+        ikm, sizeof(ikm), principal, 18, 1, key), 0);
+    assert_int_equal(derive_encryption_key(
+        ikm, sizeof(ikm), principal, 18, 2, other), 0);
+    assert_memory_not_equal(key, other, sizeof(key));
+    assert_int_equal(derive_encryption_key(
+        ikm, sizeof(ikm), "HTTP/mcp.example.com@EXAMPLE.COM", 18, 1, other), 0);
+    assert_memory_not_equal(key, other, sizeof(key));
+    ikm[0] ^= 1;
+    assert_int_equal(derive_encryption_key(
+        ikm, sizeof(ikm), principal, 18, 1, other), 0);
+    assert_memory_not_equal(key, other, sizeof(key));
+
+    assert_int_equal(derive_encryption_key(
+        ikm, 16, principal, 18, 1, other), EINVAL);
+    assert_int_equal(derive_encryption_key(
+        ikm, 32, principal, 19, 1, other), EINVAL);
+    assert_int_equal(derive_encryption_key(
+        ikm, 32, principal, 23, 1, other), EINVAL);
+    assert_int_equal(derive_encryption_key(
+        ikm, 32, "", 18, 1, other), EINVAL);
+    assert_int_equal(derive_encryption_key(
+        ikm, 32, principal, 18, 0, other), EINVAL);
+    const unsigned char zero[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
+    assert_memory_equal(other, zero, sizeof(other));
+}
+
 static void test_pkinit_san_principal(void **state)
 {
     const char *realm = "TRUSTED.TEST";
@@ -638,6 +702,7 @@ int main(void)
         /* derive_attestation_key */
         cmocka_unit_test(test_derive_attestation_key_ed25519),
         cmocka_unit_test(test_derive_attestation_key_p256),
+        cmocka_unit_test(test_derive_encryption_key),
         cmocka_unit_test(test_p256_sign_verify),
         cmocka_unit_test(test_pkinit_san_principal),
         cmocka_unit_test(test_invalid_pkinit_san_no_subject_fallback),
