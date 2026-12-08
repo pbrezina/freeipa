@@ -50,6 +50,20 @@
 #define WORKLOAD_GCM_TAG_LEN 16
 #define WORKLOAD_CONTEXT_MAX_PLAINTEXT 16384
 
+typedef struct workload_metadata_entry_st {
+    ASN1_UTF8STRING *key;
+    ASN1_UTF8STRING *value;
+} WORKLOAD_METADATA_ENTRY;
+
+DEFINE_STACK_OF(WORKLOAD_METADATA_ENTRY)
+DECLARE_ASN1_FUNCTIONS(WORKLOAD_METADATA_ENTRY)
+
+typedef STACK_OF(WORKLOAD_METADATA_ENTRY) WORKLOAD_METADATA;
+DECLARE_ASN1_FUNCTIONS(WORKLOAD_METADATA)
+
+/* Validate bounded UTF-8 text and unique, non-empty keys. */
+bool workload_metadata_valid(const WORKLOAD_METADATA *metadata);
+
 /* RFC 5084 GCMParameters; only an explicit 16-byte ICV is supported. */
 typedef struct workload_gcm_parameters_st {
     ASN1_OCTET_STRING *nonce;

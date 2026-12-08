@@ -511,6 +511,47 @@ static void test_workload_identity_invalid_context(void **state)
     }
 }
 
+static void test_workload_metadata(void **state)
+{
+    /* SEQUENCE { SEQUENCE { UTF8String "agent", UTF8String "a=b" } } */
+    static const unsigned char vector[] = {
+        0x30, 0x10, 0x30, 0x0e, 0x0c, 0x05, 'a', 'g', 'e', 'n', 't',
+        0x0c, 0x05, 'a', '=', 'b', '\n', 'x',
+    };
+    const unsigned char *p = vector;
+    WORKLOAD_METADATA *metadata = d2i_WORKLOAD_METADATA(NULL, &p, sizeof(vector));
+    WORKLOAD_METADATA_ENTRY *entry, *duplicate;
+    unsigned char *encoded = NULL;
+
+    (void)state;
+    assert_non_null(metadata);
+    assert_ptr_equal(p, vector + sizeof(vector));
+    assert_true(workload_metadata_valid(metadata));
+    assert_int_equal(i2d_WORKLOAD_METADATA(metadata, &encoded), sizeof(vector));
+    assert_memory_equal(encoded, vector, sizeof(vector));
+    OPENSSL_clear_free(encoded, sizeof(vector));
+    entry = sk_WORKLOAD_METADATA_ENTRY_value(metadata, 0);
+    duplicate = WORKLOAD_METADATA_ENTRY_new();
+    assert_non_null(duplicate);
+    assert_int_equal(ASN1_STRING_set(duplicate->key, "agent", 5), 1);
+    assert_int_equal(ASN1_STRING_set(duplicate->value, "", 0), 1);
+    assert_true(sk_WORKLOAD_METADATA_ENTRY_push(metadata, duplicate) > 0);
+    assert_false(workload_metadata_valid(metadata));
+    assert_int_equal(ASN1_STRING_set(duplicate->key, "Agent", 5), 1);
+    assert_true(workload_metadata_valid(metadata));
+    assert_int_equal(ASN1_STRING_set(entry->key, "", 0), 1);
+    assert_false(workload_metadata_valid(metadata));
+    assert_int_equal(ASN1_STRING_set(entry->key, "a", 1), 1);
+    assert_int_equal(ASN1_STRING_set(entry->value, "", 0), 1);
+    assert_true(workload_metadata_valid(metadata));
+    assert_int_equal(ASN1_STRING_set(entry->value, "a\0b", 3), 1);
+    assert_false(workload_metadata_valid(metadata));
+    assert_int_equal(ASN1_STRING_set(entry->value, "\xed\xa0\x80", 3), 1);
+    assert_false(workload_metadata_valid(metadata));
+    WORKLOAD_METADATA_free(metadata);
+    assert_true(workload_metadata_valid(NULL));
+}
+
 static void test_workload_context_vector(void **state)
 {
     static const char envelope_hex[] =
@@ -1901,6 +1942,7 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_workload_identity_fips),
         cmocka_unit_test(test_workload_identity_invalid_context),
         cmocka_unit_test(test_workload_context_vector),
+        cmocka_unit_test(test_workload_metadata),
         cmocka_unit_test(test_workload_identity_mismatch),
         cmocka_unit_test(test_workload_identity_named_hint),
         cmocka_unit_test(test_workload_identity_user_not_found),

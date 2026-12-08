@@ -24,7 +24,7 @@ from ipalib.x509_attestation.asn1 import (
     OID_WORKLOAD_IDENTITY_CONTEXT, WORKLOAD_CONTEXT_MAX_PLAINTEXT,
     encode_pkinit_san_value, encode_workload_identity_context,
     encode_workload_encryption_algorithm, encode_workload_context_aad,
-    encode_encrypted_workload_context,
+    encode_encrypted_workload_context, encode_workload_metadata,
 )
 from ipalib.x509_attestation.crypto import (
     derive_encryption_key, derive_signing_key, encrypt_workload_context,
@@ -88,6 +88,41 @@ def test_encryption_key_separation():
 def test_encryption_key_invalid_inputs(ikm, principal, enctype, kvno):
     with pytest.raises(ValueError):
         derive_encryption_key(ikm, principal, enctype, kvno)
+
+
+def test_workload_metadata_encoding():
+    metadata = {"z": "", "agent": "héllo=\nworld", "Agent": "different"}
+    encoded = encode_workload_metadata(metadata)
+    assert encoded == encode_workload_metadata(dict(reversed(
+        list(metadata.items()),
+    )))
+    decoded, rest = decoder.decode(encoded)
+    assert not rest
+    assert [(str(entry[0]), str(entry[1])) for entry in decoded] == [
+        ("Agent", "different"), ("agent", "héllo=\nworld"), ("z", ""),
+    ]
+    assert encode_workload_metadata(None) == b"\x30\x00"
+    assert encode_workload_metadata({}) == b"\x30\x00"
+    # Shared with test_workload_metadata in the KDB suite.
+    assert encode_workload_metadata({"agent": "a=b\nx"}).hex() == (
+        "3010300e0c056167656e740c05613d620a78"
+    )
+
+
+@pytest.mark.parametrize("metadata,error", [
+    ([("key", "value")], TypeError),
+    ({1: "value"}, TypeError),
+    ({"key": 1}, TypeError),
+    ({"": "value"}, ValueError),
+    ({"key\0": "value"}, ValueError),
+    ({"key": "value\0"}, ValueError),
+    ({"\ud800": "value"}, ValueError),
+    ({"key": "\udfff"}, ValueError),
+    ({"key": "x" * WORKLOAD_CONTEXT_MAX_PLAINTEXT}, ValueError),
+])
+def test_workload_metadata_invalid(metadata, error):
+    with pytest.raises(error):
+        encode_workload_metadata(metadata)
 
 
 def encrypted_context(cert):

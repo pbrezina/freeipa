@@ -12,6 +12,7 @@ All structures must be byte-for-byte compatible with the C implementations in
 gss-s4u-x509-asn1.c (OpenSSH client) and ipa_kdb_s4u_x509.c (IPA KDB plugin).
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 # OIDs — must match gss-s4u-x509-internal.h
@@ -90,6 +91,55 @@ _ALG_ED25519 = _seq(
 _ALG_ECDSA_SHA256 = _seq(
     bytes([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
 )
+
+
+def _workload_utf8(value: str, field: str, *, allow_empty: bool) -> bytes:
+    """Validate bounded text without including sensitive input in errors."""
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be a string")
+    if (not allow_empty and not value) or "\0" in value:
+        raise ValueError(f"Invalid {field}")
+    if len(value) > WORKLOAD_CONTEXT_MAX_PLAINTEXT:
+        raise ValueError("Workload context exceeds the plaintext limit")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"Invalid UTF-8 in {field}") from None
+    if len(encoded) > WORKLOAD_CONTEXT_MAX_PLAINTEXT:
+        raise ValueError("Workload context exceeds the plaintext limit")
+    return encoded
+
+
+def encode_workload_metadata(
+    metadata: Mapping[str, str] | None = None,
+) -> bytes:
+    """Encode standalone metadata, ordered by UTF-8 key bytes.
+
+    Keys are case-sensitive and non-empty; values may be empty. Neither is
+    normalized. The whole DER value must fit within the plaintext limit.
+    """
+    if metadata is None:
+        return _seq(b"")
+    if not isinstance(metadata, Mapping):
+        raise TypeError("Workload metadata must be a mapping")
+    entries = []
+    seen = set()
+    size = 0
+    for key, value in metadata.items():
+        key_bytes = _workload_utf8(key, "metadata key", allow_empty=False)
+        value_bytes = _workload_utf8(value, "metadata value", allow_empty=True)
+        if key_bytes in seen:
+            raise ValueError("Duplicate workload metadata key")
+        seen.add(key_bytes)
+        entry = _seq(_tlv(0x0c, key_bytes) + _tlv(0x0c, value_bytes))
+        size += len(entry)
+        if size > WORKLOAD_CONTEXT_MAX_PLAINTEXT:
+            raise ValueError("Workload metadata exceeds the plaintext limit")
+        entries.append((key_bytes, entry))
+    encoded = _seq(b"".join(entry for _, entry in sorted(entries)))
+    if len(encoded) > WORKLOAD_CONTEXT_MAX_PLAINTEXT:
+        raise ValueError("Workload metadata exceeds the plaintext limit")
+    return encoded
 
 
 def encode_workload_identity_context() -> bytes:

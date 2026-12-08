@@ -89,6 +89,116 @@ ASN1_SEQUENCE(OIDC_AUTHN_CONTEXT) = {
 
 IMPLEMENT_ASN1_FUNCTIONS(OIDC_AUTHN_CONTEXT)
 
+/* Clear string storage before the ASN.1 allocator releases it, including
+ * recursive cleanup after a partially decoded object fails. */
+static void
+clear_workload_string(ASN1_STRING *value)
+{
+    if (value && ASN1_STRING_length(value) > 0)
+        OPENSSL_cleanse((void *)ASN1_STRING_get0_data(value),
+                        ASN1_STRING_length(value));
+}
+
+static int
+workload_metadata_entry_cb(int operation, ASN1_VALUE **value,
+                           const ASN1_ITEM *item, void *arg)
+{
+    if (operation == ASN1_OP_FREE_PRE && *value) {
+        WORKLOAD_METADATA_ENTRY *entry = (WORKLOAD_METADATA_ENTRY *)*value;
+
+        clear_workload_string(entry->key);
+        clear_workload_string(entry->value);
+    }
+    return 1;
+}
+
+ASN1_SEQUENCE_cb(WORKLOAD_METADATA_ENTRY, workload_metadata_entry_cb) = {
+    ASN1_SIMPLE(WORKLOAD_METADATA_ENTRY, key, ASN1_UTF8STRING),
+    ASN1_SIMPLE(WORKLOAD_METADATA_ENTRY, value, ASN1_UTF8STRING),
+} ASN1_SEQUENCE_END_cb(WORKLOAD_METADATA_ENTRY, WORKLOAD_METADATA_ENTRY)
+
+IMPLEMENT_ASN1_FUNCTIONS(WORKLOAD_METADATA_ENTRY)
+
+ASN1_ITEM_TEMPLATE(WORKLOAD_METADATA) =
+    ASN1_EX_TEMPLATE_TYPE(ASN1_TFLG_SEQUENCE_OF, 0, WORKLOAD_METADATA,
+                          WORKLOAD_METADATA_ENTRY)
+ASN1_ITEM_TEMPLATE_END(WORKLOAD_METADATA)
+
+IMPLEMENT_ASN1_FUNCTIONS(WORKLOAD_METADATA)
+
+static bool
+workload_text_valid(const ASN1_STRING *value, bool allow_empty)
+{
+    const unsigned char *data;
+    int len, offset = 0;
+
+    if (!value)
+        return false;
+    len = ASN1_STRING_length(value);
+    if (len < 0 || len > WORKLOAD_CONTEXT_MAX_PLAINTEXT ||
+        (!allow_empty && len == 0))
+        return false;
+    data = ASN1_STRING_get0_data(value);
+    while (offset < len) {
+        unsigned long character;
+        int consumed = UTF8_getc(data + offset, len - offset, &character);
+
+        if (consumed <= 0 || character == 0 || character > 0x10ffff ||
+            (character >= 0xd800 && character <= 0xdfff))
+            return false;
+        offset += consumed;
+    }
+    return true;
+}
+
+static int
+workload_metadata_key_cmp(const void *left, const void *right)
+{
+    const WORKLOAD_METADATA_ENTRY *a = *(WORKLOAD_METADATA_ENTRY *const *)left;
+    const WORKLOAD_METADATA_ENTRY *b = *(WORKLOAD_METADATA_ENTRY *const *)right;
+
+    return ASN1_STRING_cmp(a->key, b->key);
+}
+
+bool
+workload_metadata_valid(const WORKLOAD_METADATA *metadata)
+{
+    WORKLOAD_METADATA_ENTRY **entries;
+    int count, encoded_len;
+    bool valid = false;
+
+    if (!metadata)
+        return true;
+    count = sk_WORKLOAD_METADATA_ENTRY_num(metadata);
+    /* An entry with a one-byte key and empty value takes seven DER bytes. */
+    if (count < 0 || count > WORKLOAD_CONTEXT_MAX_PLAINTEXT / 7)
+        return false;
+    encoded_len = i2d_WORKLOAD_METADATA(metadata, NULL);
+    if (encoded_len <= 0 || encoded_len > WORKLOAD_CONTEXT_MAX_PLAINTEXT)
+        return false;
+    if (count == 0)
+        return true;
+    entries = calloc(count, sizeof(*entries));
+    if (!entries)
+        return false;
+    for (int i = 0; i < count; i++) {
+        entries[i] = sk_WORKLOAD_METADATA_ENTRY_value(metadata, i);
+        if (!entries[i] ||
+            !workload_text_valid(entries[i]->key, false) ||
+            !workload_text_valid(entries[i]->value, true))
+            goto done;
+    }
+    qsort(entries, count, sizeof(*entries), workload_metadata_key_cmp);
+    for (int i = 1; i < count; i++) {
+        if (workload_metadata_key_cmp(&entries[i - 1], &entries[i]) == 0)
+            goto done;
+    }
+    valid = true;
+done:
+    free(entries);
+    return valid;
+}
+
 ASN1_SEQUENCE(WORKLOAD_GCM_PARAMETERS) = {
     ASN1_SIMPLE(WORKLOAD_GCM_PARAMETERS, nonce, ASN1_OCTET_STRING),
     /* RFC 5084 defaults to 12 bytes if absent; our profile requires 16. */
