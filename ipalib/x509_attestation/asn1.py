@@ -147,6 +147,23 @@ def encode_workload_identity_context() -> bytes:
     return b""
 
 
+def _encode_workload_identity_context(
+    oauth2_token: str, metadata: Mapping[str, str] | None = None,
+) -> bytes:
+    """Encode the versioned token-bearing workload plaintext."""
+    token = _workload_utf8(oauth2_token, "OAuth2 token", allow_empty=False)
+    if token[:7].lower() == b"bearer ":
+        raise ValueError("Expected a raw OAuth2 token, not an HTTP header")
+    metadata_der = encode_workload_metadata(metadata)
+    body = _int_der(0) + _octstr(token)
+    if metadata_der != _seq(b""):
+        body += _explicit(0, metadata_der)
+    encoded = _seq(body)
+    if len(encoded) > WORKLOAD_CONTEXT_MAX_PLAINTEXT:
+        raise ValueError("Workload context exceeds the plaintext limit")
+    return encoded
+
+
 def encode_workload_encryption_algorithm(nonce: bytes) -> bytes:
     """RFC 5084 id-aes256-GCM, with a 12-byte nonce and 16-byte ICV."""
     if len(nonce) != WORKLOAD_GCM_NONCE_LEN:

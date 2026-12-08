@@ -25,6 +25,7 @@ from ipalib.x509_attestation.asn1 import (
     encode_pkinit_san_value, encode_workload_identity_context,
     encode_workload_encryption_algorithm, encode_workload_context_aad,
     encode_encrypted_workload_context, encode_workload_metadata,
+    _encode_workload_identity_context,
 )
 from ipalib.x509_attestation.crypto import (
     derive_encryption_key, derive_signing_key, encrypt_workload_context,
@@ -123,6 +124,33 @@ def test_workload_metadata_encoding():
 def test_workload_metadata_invalid(metadata, error):
     with pytest.raises(error):
         encode_workload_metadata(metadata)
+
+
+@pytest.mark.parametrize("metadata,expected", [
+    (None, "3011020100040c6f70617175652d746f6b656e"),
+    ({"agent": "a=b\nx", "empty": ""},
+     "3030020100040c6f70617175652d746f6b656ea01d301b"
+     "300e0c056167656e740c05613d620a7830090c05656d7074790c00"),
+])
+def test_workload_context_codec(metadata, expected):
+    # Shared with test_workload_context_codec in the KDB suite.
+    encoded = _encode_workload_identity_context("opaque-token", metadata)
+    assert encoded.hex() == expected
+    assert _encode_workload_identity_context("opaque-token", {}) == (
+        _encode_workload_identity_context("opaque-token", None)
+    )
+
+
+@pytest.mark.parametrize("token,error", [
+    (None, TypeError), (b"token", TypeError), (1, TypeError),
+    ("", ValueError), ("token\0value", ValueError),
+    ("\ud800", ValueError), ("Bearer token", ValueError),
+    ("bEaReR token", ValueError),
+    ("x" * WORKLOAD_CONTEXT_MAX_PLAINTEXT, ValueError),
+])
+def test_workload_context_invalid_token(token, error):
+    with pytest.raises(error):
+        _encode_workload_identity_context(token)
 
 
 def encrypted_context(cert):

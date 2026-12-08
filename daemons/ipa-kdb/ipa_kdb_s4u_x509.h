@@ -80,10 +80,19 @@ typedef struct encrypted_workload_context_st {
 
 DECLARE_ASN1_FUNCTIONS(ENCRYPTED_WORKLOAD_CONTEXT)
 
-/* No plaintext fields yet. Keep a typed context for future extensions. */
 typedef struct workload_identity_context_st {
-    uint32_t version;
+    ASN1_INTEGER *version;
+    ASN1_OCTET_STRING *oauth2_token;
+    WORKLOAD_METADATA *metadata; /* [0] EXPLICIT OPTIONAL */
 } WORKLOAD_IDENTITY_CONTEXT;
+
+DECLARE_ASN1_FUNCTIONS(WORKLOAD_IDENTITY_CONTEXT)
+
+/* These helpers borrow their inputs. The decoder returns owned context whose
+ * ASN.1 free function clears token and metadata storage, including on errors. */
+bool workload_identity_context_valid(const WORKLOAD_IDENTITY_CONTEXT *context);
+WORKLOAD_IDENTITY_CONTEXT *decode_workload_identity_context(
+    const unsigned char *data, size_t len);
 
 /* ------------------------------------------------------------------ *
  * ASN.1 type definitions for the custom X.509 extensions.

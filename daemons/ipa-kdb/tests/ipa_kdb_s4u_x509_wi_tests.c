@@ -511,6 +511,47 @@ static void test_workload_identity_invalid_context(void **state)
     }
 }
 
+static void test_workload_context_codec(void **state)
+{
+    static const char *vectors[] = {
+        "3011020100040c6f70617175652d746f6b656e",
+        "3030020100040c6f70617175652d746f6b656ea01d301b"
+        "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+    };
+
+    (void)state;
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        long len;
+        unsigned char *der = OPENSSL_hexstr2buf(vectors[i], &len);
+        WORKLOAD_IDENTITY_CONTEXT *context;
+
+        assert_non_null(der);
+        context = decode_workload_identity_context(der, len);
+        assert_non_null(context);
+        assert_true(workload_identity_context_valid(context));
+        assert_int_equal(ASN1_STRING_length(context->oauth2_token), 12);
+        assert_memory_equal(ASN1_STRING_get0_data(context->oauth2_token),
+                             "opaque-token", 12);
+        if (i == 0) {
+            assert_null(context->metadata);
+        } else {
+            WORKLOAD_METADATA_ENTRY *entry =
+                sk_WORKLOAD_METADATA_ENTRY_value(context->metadata, 0);
+            assert_int_equal(sk_WORKLOAD_METADATA_ENTRY_num(context->metadata),
+                             2);
+            assert_memory_equal(ASN1_STRING_get0_data(entry->key), "agent", 5);
+            assert_memory_equal(ASN1_STRING_get0_data(entry->value), "a=b\nx", 5);
+        }
+        WORKLOAD_IDENTITY_CONTEXT_free(context);
+        der[0] = 0x31;
+        assert_null(decode_workload_identity_context(der, len));
+        OPENSSL_clear_free(der, len);
+    }
+    assert_null(decode_workload_identity_context(NULL, 0));
+    assert_null(decode_workload_identity_context(
+        (const unsigned char *)"", 0));
+}
+
 static void test_workload_metadata(void **state)
 {
     /* SEQUENCE { SEQUENCE { UTF8String "agent", UTF8String "a=b" } } */
@@ -597,7 +638,7 @@ static void test_workload_context_vector(void **state)
         ikm, sizeof(ikm), "mcp/mcp.example.com@EXAMPLE.COM", 18, 1, key), 0);
     assert_int_equal(decrypt_workload_identity_context(cert, key, &context), 0);
     assert_non_null(context);
-    assert_int_equal(context->version, 0);
+    assert_int_equal(ASN1_INTEGER_get(context->version), 0);
     handler->free_context(context);
     context = NULL;
 
@@ -715,9 +756,11 @@ static void test_workload_identity_user_not_found(void **state)
     const struct ipa_s4u_cert_handler *handler =
         find_handler("workload_identity");
     X509 *cert = X509_new();
-    WORKLOAD_IDENTITY_CONTEXT context = { 0 };
+    WORKLOAD_IDENTITY_CONTEXT *context = WORKLOAD_IDENTITY_CONTEXT_new();
 
     assert_non_null(cert);
+    assert_non_null(context);
+    assert_int_equal(ASN1_INTEGER_set(context->version, 0), 1);
     assert_int_equal(set_cert_name(cert, false, "alice"), 1);
     assert_int_equal(krb5_init_context(&kctx), 0);
     assert_int_equal(krb5_build_principal(kctx, &hint, 11U, "EXAMPLE.COM",
@@ -738,10 +781,11 @@ static void test_workload_identity_user_not_found(void **state)
 
     assert_int_equal(handler->verify_context(kctx, handler, cert, hint,
                                              KRB5_KDB_FLAG_CLIENT,
-                                             &context, &entry_out),
+                                             context, &entry_out),
                      KRB5_KDB_NOENTRY);
     assert_null(entry_out);
 
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
     X509_free(cert);
     krb5_free_principal(kctx, hint);
     krb5_free_context(kctx);
@@ -1943,6 +1987,7 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_workload_identity_invalid_context),
         cmocka_unit_test(test_workload_context_vector),
         cmocka_unit_test(test_workload_metadata),
+        cmocka_unit_test(test_workload_context_codec),
         cmocka_unit_test(test_workload_identity_mismatch),
         cmocka_unit_test(test_workload_identity_named_hint),
         cmocka_unit_test(test_workload_identity_user_not_found),

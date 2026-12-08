@@ -28,6 +28,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <time.h>
 #include <arpa/inet.h>
@@ -126,6 +127,27 @@ ASN1_ITEM_TEMPLATE_END(WORKLOAD_METADATA)
 
 IMPLEMENT_ASN1_FUNCTIONS(WORKLOAD_METADATA)
 
+static int
+workload_identity_context_cb(int operation, ASN1_VALUE **value,
+                             const ASN1_ITEM *item, void *arg)
+{
+    if (operation == ASN1_OP_FREE_PRE && *value) {
+        WORKLOAD_IDENTITY_CONTEXT *context =
+            (WORKLOAD_IDENTITY_CONTEXT *)*value;
+
+        clear_workload_string(context->oauth2_token);
+    }
+    return 1;
+}
+
+ASN1_SEQUENCE_cb(WORKLOAD_IDENTITY_CONTEXT, workload_identity_context_cb) = {
+    ASN1_SIMPLE(WORKLOAD_IDENTITY_CONTEXT, version, ASN1_INTEGER),
+    ASN1_SIMPLE(WORKLOAD_IDENTITY_CONTEXT, oauth2_token, ASN1_OCTET_STRING),
+    ASN1_EXP_OPT(WORKLOAD_IDENTITY_CONTEXT, metadata, WORKLOAD_METADATA, 0),
+} ASN1_SEQUENCE_END_cb(WORKLOAD_IDENTITY_CONTEXT, WORKLOAD_IDENTITY_CONTEXT)
+
+IMPLEMENT_ASN1_FUNCTIONS(WORKLOAD_IDENTITY_CONTEXT)
+
 static bool
 workload_text_valid(const ASN1_STRING *value, bool allow_empty)
 {
@@ -214,6 +236,52 @@ ASN1_SEQUENCE(ENCRYPTED_WORKLOAD_CONTEXT) = {
 } ASN1_SEQUENCE_END(ENCRYPTED_WORKLOAD_CONTEXT)
 
 IMPLEMENT_ASN1_FUNCTIONS(ENCRYPTED_WORKLOAD_CONTEXT)
+
+bool
+workload_identity_context_valid(const WORKLOAD_IDENTITY_CONTEXT *context)
+{
+    uint64_t version;
+    const unsigned char *token;
+    int token_len, encoded_len;
+
+    if (!context || !context->version ||
+        !ASN1_INTEGER_get_uint64(&version, context->version) || version != 0 ||
+        !workload_text_valid(context->oauth2_token, false) ||
+        !workload_metadata_valid(context->metadata))
+        return false;
+    token = ASN1_STRING_get0_data(context->oauth2_token);
+    token_len = ASN1_STRING_length(context->oauth2_token);
+    if (token_len >= 7 && strncasecmp((const char *)token, "Bearer ", 7) == 0)
+        return false;
+    encoded_len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, NULL);
+    return encoded_len > 0 && encoded_len <= WORKLOAD_CONTEXT_MAX_PLAINTEXT;
+}
+
+WORKLOAD_IDENTITY_CONTEXT *
+decode_workload_identity_context(const unsigned char *data, size_t len)
+{
+    const unsigned char *p = data;
+    WORKLOAD_IDENTITY_CONTEXT *context = NULL;
+    unsigned char *canonical = NULL;
+    int canonical_len = 0;
+
+    if (!data || len == 0 || len > WORKLOAD_CONTEXT_MAX_PLAINTEXT)
+        return NULL;
+    context = d2i_WORKLOAD_IDENTITY_CONTEXT(NULL, &p, len);
+    if (!context || p != data + len || !workload_identity_context_valid(context))
+        goto invalid;
+    canonical_len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &canonical);
+    if (canonical_len <= 0 || (size_t)canonical_len != len ||
+        memcmp(data, canonical, len) != 0)
+        goto invalid;
+    OPENSSL_clear_free(canonical, canonical_len);
+    return context;
+
+invalid:
+    OPENSSL_clear_free(canonical, canonical_len > 0 ? canonical_len : 0);
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
+    return NULL;
+}
 
 typedef struct {
     ASN1_TIME *not_before;
@@ -490,21 +558,25 @@ encode_workload_context_aad(X509 *cert, ENCRYPTED_WORKLOAD_CONTEXT *envelope,
 static WORKLOAD_IDENTITY_CONTEXT *
 parse_workload_identity_context(const unsigned char *data, size_t len)
 {
+    WORKLOAD_IDENTITY_CONTEXT *context;
+
     /* Version 0 deliberately carries no fields. Do not silently ignore
      * unknown plaintext: this parser will grow when the schema is defined. */
     (void)data;
     if (len != 0)
         return NULL;
-    return calloc(1, sizeof(WORKLOAD_IDENTITY_CONTEXT));
+    context = WORKLOAD_IDENTITY_CONTEXT_new();
+    if (context && !ASN1_INTEGER_set(context->version, 0)) {
+        WORKLOAD_IDENTITY_CONTEXT_free(context);
+        return NULL;
+    }
+    return context;
 }
 
 static void
 free_workload_identity_context(void *context)
 {
-    if (context) {
-        OPENSSL_cleanse(context, sizeof(WORKLOAD_IDENTITY_CONTEXT));
-        free(context);
-    }
+    WORKLOAD_IDENTITY_CONTEXT_free(context);
 }
 
 krb5_error_code
@@ -2021,7 +2093,7 @@ workload_identity_s4u_verify_context(
     }
 
     const WORKLOAD_IDENTITY_CONTEXT *context = svc_context;
-    if (!context || context->version != 0)
+    if (!context || !context->version || ASN1_INTEGER_get(context->version) != 0)
         return KRB5KDC_ERR_PREAUTH_FAILED;
 
     ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
