@@ -500,6 +500,8 @@ OIDs are allocated under `2.16.840.1.113730.3.8.15.3.*`:
 | `...3.3` | `id-ce-oidcAuthnContext` | `oidc` |
 | `...3.4` | (reserved) | — |
 | `...3.5` | `id-ce-pamAuthnContext` | `pam` (future) |
+| `...3.6` | (reserved for a possible attestation EKU) | — |
+| `...3.7` | `id-ce-workloadIdentityContext` | `workload_identity` |
 
 SSH authentication context (`id-ce-sshAuthnContext`, OID `...3.2`):
 
