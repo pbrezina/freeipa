@@ -142,12 +142,7 @@ def encode_workload_metadata(
     return encoded
 
 
-def encode_workload_identity_context() -> bytes:
-    """Build the workload plaintext. Version 0 has no fields yet."""
-    return b""
-
-
-def _encode_workload_identity_context(
+def encode_workload_identity_context(
     oauth2_token: str, metadata: Mapping[str, str] | None = None,
 ) -> bytes:
     """Encode the versioned token-bearing workload plaintext."""

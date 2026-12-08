@@ -25,7 +25,6 @@ from ipalib.x509_attestation.asn1 import (
     encode_pkinit_san_value, encode_workload_identity_context,
     encode_workload_encryption_algorithm, encode_workload_context_aad,
     encode_encrypted_workload_context, encode_workload_metadata,
-    _encode_workload_identity_context,
 )
 from ipalib.x509_attestation.crypto import (
     derive_encryption_key, derive_signing_key, encrypt_workload_context,
@@ -37,6 +36,19 @@ SUBJECT_NAME = x509.ObjectIdentifier("2.5.4.41")
 ISSUER_REALM = "IPA.TEST"
 ISSUER_HOST = "host.ipa.test"
 USER_REALM = "AD.TEST"
+
+WORKLOAD_ENVELOPE_NO_SAN = (
+    "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
+    "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
+    "354464461fad529cee7157a8208c35f11831f35fb37cea58b5e74febd4417f247e994"
+    "ed02a"
+)
+WORKLOAD_ENVELOPE_SAN = (
+    "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
+    "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
+    "354464461fad529cee7157a8208c35f11831f35fb3fabb438add4976fde2584be30180"
+    "d8a5"
+)
 
 
 @pytest.mark.parametrize("enctype,length,expected", [
@@ -134,10 +146,10 @@ def test_workload_metadata_invalid(metadata, error):
 ])
 def test_workload_context_codec(metadata, expected):
     # Shared with test_workload_context_codec in the KDB suite.
-    encoded = _encode_workload_identity_context("opaque-token", metadata)
+    encoded = encode_workload_identity_context("opaque-token", metadata)
     assert encoded.hex() == expected
-    assert _encode_workload_identity_context("opaque-token", {}) == (
-        _encode_workload_identity_context("opaque-token", None)
+    assert encode_workload_identity_context("opaque-token", {}) == (
+        encode_workload_identity_context("opaque-token", None)
     )
 
 
@@ -150,7 +162,7 @@ def test_workload_context_codec(metadata, expected):
 ])
 def test_workload_context_invalid_token(token, error):
     with pytest.raises(error):
-        _encode_workload_identity_context(token)
+        encode_workload_identity_context(token)
 
 
 def encrypted_context(cert):
@@ -194,14 +206,19 @@ def test_workload_encrypted_context(
                         1, enctype, b"K" * length)
     der = build_workload_identity_attestation_cert(
         f"alice@{USER_REALM}", host_pubkey, entry,
+        oauth2_token="opaque-token", metadata={"agent": "a=b\nx", "empty": ""},
     )
     cert = x509.load_der_x509_certificate(der)
     algorithm, nonce, encrypted = encrypted_context(cert)
-    # Empty ciphertext still has an authenticated tag.
-    assert len(encrypted) == 16
+    plaintext = encode_workload_identity_context(
+        "opaque-token", {"agent": "a=b\nx", "empty": ""},
+    )
+    assert len(encrypted) == len(plaintext) + 16
     key = derive_encryption_key(entry.key, entry.principal, enctype, 1)
     aad = certificate_aad(cert, algorithm)
-    assert AESGCM(key).decrypt(nonce, encrypted, aad) == b""
+    assert AESGCM(key).decrypt(nonce, encrypted, aad) == plaintext
+    assert b"opaque-token" not in der
+    assert b"a=b\nx" not in der
     assert_user(cert, "alice")
     signing = derive_signing_key(
         entry.key, ISSUER_HOST, ISSUER_REALM, 1, fips, "workload_identity",
@@ -214,6 +231,7 @@ def test_workload_encrypted_context(
     other = x509.load_der_x509_certificate(
         build_workload_identity_attestation_cert(
             f"alice@{USER_REALM}", host_pubkey, entry,
+            oauth2_token="opaque-token",
         ),
     )
     assert encrypted_context(other)[1] != nonce
@@ -226,7 +244,6 @@ def test_workload_encrypted_context(
 
 def test_workload_encryption_payload():
     key, nonce, aad = b"K" * 32, bytes(range(12)), b"authenticated context"
-    assert encode_workload_identity_context() == b""
     for plaintext in [b"", b"future sensitive fields",
                       b"x" * WORKLOAD_CONTEXT_MAX_PLAINTEXT]:
         encrypted = encrypt_workload_context(key, plaintext, nonce, aad)
@@ -307,12 +324,13 @@ def test_workload_envelope_vector(with_san):
     key = derive_encryption_key(
         b"K" * 32, "mcp/mcp.example.com@EXAMPLE.COM", 18, 1,
     )
-    encrypted = encrypt_workload_context(key, b"", nonce, aad)
-    tag = ("650080be8d7179854f7f077b1564e520" if with_san
-           else "82c5e466eb09ff0316460030b9b17f90")
+    plaintext = encode_workload_identity_context(
+        "opaque-token", {"agent": "a=b\nx", "empty": ""},
+    )
+    encrypted = encrypt_workload_context(key, plaintext, nonce, aad)
+    expected = WORKLOAD_ENVELOPE_SAN if with_san else WORKLOAD_ENVELOPE_NO_SAN
     assert encode_encrypted_workload_context(algorithm, encrypted).hex() == (
-        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
-        "0201100410" + tag
+        expected
     )
 
 

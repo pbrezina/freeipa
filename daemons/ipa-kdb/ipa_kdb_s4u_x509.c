@@ -555,24 +555,6 @@ encode_workload_context_aad(X509 *cert, ENCRYPTED_WORKLOAD_CONTEXT *envelope,
     return len;
 }
 
-static WORKLOAD_IDENTITY_CONTEXT *
-parse_workload_identity_context(const unsigned char *data, size_t len)
-{
-    WORKLOAD_IDENTITY_CONTEXT *context;
-
-    /* Version 0 deliberately carries no fields. Do not silently ignore
-     * unknown plaintext: this parser will grow when the schema is defined. */
-    (void)data;
-    if (len != 0)
-        return NULL;
-    context = WORKLOAD_IDENTITY_CONTEXT_new();
-    if (context && !ASN1_INTEGER_set(context->version, 0)) {
-        WORKLOAD_IDENTITY_CONTEXT_free(context);
-        return NULL;
-    }
-    return context;
-}
-
 static void
 free_workload_identity_context(void *context)
 {
@@ -667,7 +649,7 @@ decrypt_workload_identity_context(
         out_len + final_len != ciphertext_len)
         goto done;
 
-    *context_out = parse_workload_identity_context(plaintext, ciphertext_len);
+    *context_out = decode_workload_identity_context(plaintext, ciphertext_len);
     if (*context_out)
         ret = 0;
 done:
@@ -2093,7 +2075,7 @@ workload_identity_s4u_verify_context(
     }
 
     const WORKLOAD_IDENTITY_CONTEXT *context = svc_context;
-    if (!context || !context->version || ASN1_INTEGER_get(context->version) != 0)
+    if (!workload_identity_context_valid(context))
         return KRB5KDC_ERR_PREAUTH_FAILED;
 
     ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,

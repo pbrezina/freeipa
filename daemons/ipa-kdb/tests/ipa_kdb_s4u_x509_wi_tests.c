@@ -96,7 +96,7 @@ static void mock_wi_uid(struct ipadb_e_data *ied, struct berval **values)
 
 /*
  * WI certificates carry an issuer binding, an ephemeral subject key, and
- * encrypted empty context. The service's registered key is DER SPKI.
+ * encrypted token and metadata. The service's registered key is DER SPKI.
  * Returns malloc'd DER and its length, or NULL on failure.
  */
 static unsigned char *
@@ -112,6 +112,13 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
     unsigned char *cert_der = NULL;
     char *principal = NULL;
     unsigned char encryption_key[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
+    long plaintext_len = 0;
+    unsigned char *plaintext = OPENSSL_hexstr2buf(
+        strcmp(service, "mcp") == 0
+            ? "3030020100040c6f70617175652d746f6b656ea01d301b"
+              "300e0c056167656e740c05613d620a7830090c05656d7074790c00"
+            : "3011020100040c6f70617175652d746f6b656e",
+        &plaintext_len);
 
     *cert_der_len_out = 0;
 
@@ -137,16 +144,18 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
         goto done;
     }
 
-    if (derive_encryption_key(ikm, ikm_len, principal, enctype, kvno,
-                               encryption_key) != 0 ||
+    if (!plaintext ||
+        derive_encryption_key(ikm, ikm_len, principal, enctype, kvno,
+                                encryption_key) != 0 ||
         s4u_x509_cert_add_workload_context(
-            cert, encryption_key, NULL, 0) != 0)
+            cert, encryption_key, plaintext, plaintext_len) != 0)
         goto done;
 
     cert_der = s4u_x509_cert_sign_and_encode(cert, derived_key, fips_mode,
                                              cert_der_len_out);
 
 done:
+    OPENSSL_clear_free(plaintext, plaintext_len);
     OPENSSL_cleanse(encryption_key, sizeof(encryption_key));
     free(principal);
     EVP_PKEY_free(derived_key);
@@ -258,18 +267,20 @@ mutate_workload_context(X509 *cert, enum workload_context_mutation mutation)
             WORKLOAD_GCM_PARAMETERS_free(gcm);
         } else if (mutation >= WI_CONTEXT_TAG &&
                    mutation <= WI_CONTEXT_CIPHERTEXT) {
-            unsigned char data[WORKLOAD_GCM_TAG_LEN + 1] = { 0 };
+            len = ASN1_STRING_length(envelope->encrypted_data);
+            unsigned char *data = OPENSSL_malloc(len);
+            assert_non_null(data);
             memcpy(data, ASN1_STRING_get0_data(envelope->encrypted_data),
-                     WORKLOAD_GCM_TAG_LEN);
-            len = WORKLOAD_GCM_TAG_LEN;
+                     len);
             if (mutation == WI_CONTEXT_TAG)
-                data[0] ^= 1;
+                data[len - 1] ^= 1;
             else if (mutation == WI_CONTEXT_SHORT_TAG)
-                len--;
+                len = WORKLOAD_GCM_TAG_LEN - 1;
             else
-                len++;
+                data[0] ^= 1;
             assert_int_equal(ASN1_OCTET_STRING_set(
                 envelope->encrypted_data, data, len), 1);
+            OPENSSL_free(data);
         }
         if (mutation == WI_CONTEXT_OVERSIZED) {
             size_t size = WORKLOAD_CONTEXT_MAX_PLAINTEXT +
@@ -596,8 +607,10 @@ static void test_workload_metadata(void **state)
 static void test_workload_context_vector(void **state)
 {
     static const char envelope_hex[] =
-        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
-        "020110041082c5e466eb09ff0316460030b9b17f90";
+        "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
+        "354464461fad529cee7157a8208c35f11831f35fb37cea58b5e74febd4417f247e994"
+        "ed02a";
     static const char aad_hex[] =
         "3065020100301e060960864801650304012e3011040c000102030405060708090a0b"
         "020110040762696e64696e670201073020170d3330303130313030303030305a180f"
@@ -639,6 +652,10 @@ static void test_workload_context_vector(void **state)
     assert_int_equal(decrypt_workload_identity_context(cert, key, &context), 0);
     assert_non_null(context);
     assert_int_equal(ASN1_INTEGER_get(context->version), 0);
+    assert_int_equal(ASN1_STRING_length(context->oauth2_token), 12);
+    assert_memory_equal(ASN1_STRING_get0_data(context->oauth2_token),
+                         "opaque-token", 12);
+    assert_int_equal(sk_WORKLOAD_METADATA_ENTRY_num(context->metadata), 2);
     handler->free_context(context);
     context = NULL;
 
@@ -650,8 +667,10 @@ static void test_workload_context_vector(void **state)
     /* Python's second vector includes the PKINIT SAN used by the real
      * workload builder, not just the legacy Subject-name fallback. */
     const char san_envelope_hex[] =
-        "3035020100301e060960864801650304012e3011040c000102030405060708090a0b"
-        "0201100410650080be8d7179854f7f077b1564e520";
+        "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
+        "354464461fad529cee7157a8208c35f11831f35fb3fabb438add4976fde2584be30180"
+        "d8a5";
     krb5_data user = { .data = "alice", .length = 5 };
     ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
     int idx = X509_get_ext_by_OBJ(cert, oid, -1);
@@ -667,11 +686,10 @@ static void test_workload_context_vector(void **state)
     handler->free_context(context);
     context = NULL;
 
-    /* Non-empty authenticated plaintext is not silently accepted before
-     * the workload field schema and its validation have been implemented. */
+    /* Authenticated empty or malformed plaintext cannot satisfy the schema. */
     unsigned char *plaintext = OPENSSL_zalloc(WORKLOAD_CONTEXT_MAX_PLAINTEXT);
     assert_non_null(plaintext);
-    const size_t lengths[] = { 1, WORKLOAD_CONTEXT_MAX_PLAINTEXT };
+    const size_t lengths[] = { 0, 1, WORKLOAD_CONTEXT_MAX_PLAINTEXT };
     for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
         idx = X509_get_ext_by_OBJ(cert, oid, -1);
         X509_EXTENSION_free(X509_delete_ext(cert, idx));
@@ -761,6 +779,8 @@ static void test_workload_identity_user_not_found(void **state)
     assert_non_null(cert);
     assert_non_null(context);
     assert_int_equal(ASN1_INTEGER_set(context->version, 0), 1);
+    assert_int_equal(ASN1_OCTET_STRING_set(context->oauth2_token,
+                                          (const unsigned char *)"token", 5), 1);
     assert_int_equal(set_cert_name(cert, false, "alice"), 1);
     assert_int_equal(krb5_init_context(&kctx), 0);
     assert_int_equal(krb5_build_principal(kctx, &hint, 11U, "EXAMPLE.COM",

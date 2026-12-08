@@ -679,6 +679,8 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                     with acquire_kerberos_workload_identity(
                         {self.ipa_test_user!r} + '@' + {realm!r},
                         {self.attest_pubkey_path!r}, keytab_path={keytab!r},
+                        oauth2_token='synthetic-integration-token',
+                        metadata={{'agent': 'workload-integration-test'}},
                     ) as identity:
                         wi_princ = identity.principal
                         name, wi_realm = wi_princ.rsplit('@', 1)
@@ -709,6 +711,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                             {denied_user!r} + '@' + {realm!r},
                             {self.attest_pubkey_path!r},
                             keytab_path={keytab!r},
+                            oauth2_token='synthetic-integration-token',
                         ):
                             denied_context = gssapi.SecurityContext(
                                 name=host_name, usage='initiate',

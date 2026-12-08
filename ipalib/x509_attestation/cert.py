@@ -16,6 +16,7 @@ Design: doc/designs/krb-s4u-x509-assertion.md
 """
 
 import os
+from collections.abc import Mapping
 from datetime import datetime, timezone, timedelta
 
 from cryptography import x509
@@ -369,6 +370,9 @@ def build_workload_identity_attestation_cert(
     user: str,
     service_pubkey,
     keytab_entry: KeytabEntry,
+    *,
+    oauth2_token: str,
+    metadata: Mapping[str, str] | None = None,
 ) -> bytes:
     """
     Build a DER-encoded workload identity S4U2Self attestation certificate.
@@ -380,19 +384,22 @@ def build_workload_identity_attestation_cert(
                      cryptography public key object.
     keytab_entry:    Signing-key material and issuer principal of the form
                      service/host@REALM.
+    oauth2_token:    Required raw OAuth2 user or OBO token.
+    metadata:        Optional string-to-string workload metadata mapping.
 
     Returns
     -------
     DER-encoded X.509 certificate bytes, valid for 300 seconds, with an
-    ephemeral subject public key and an encrypted, currently empty workload
-    context. Actual workload fields will be added to the context builder.
+    ephemeral subject public key and encrypted token and workload metadata.
     """
     return _build_cert_core(
         user=user,
         service_type="workload_identity",
         host_pubkey=service_pubkey,
         keytab_entry=keytab_entry,
-        workload_context=encode_workload_identity_context(),
+        workload_context=encode_workload_identity_context(
+            oauth2_token, metadata,
+        ),
     )
 
 

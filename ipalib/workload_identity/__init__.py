@@ -23,12 +23,13 @@ The service must already have a TGT in its current credential cache. The
 temporary KRB5CCNAME override is a development workaround and is not safe
 for overlapping impersonation contexts in threads or asynchronous tasks.
 
-OAuth2 tokens and workload metadata are not implemented yet.
+OAuth2 tokens and optional workload metadata are sent in encrypted context.
 The result always reports the principal actually returned by the KDC.
 """
 
 import ctypes
 import os
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager
 from tempfile import TemporaryDirectory
 
@@ -41,6 +42,7 @@ from ipalib.x509_attestation import (
     get_principal_keytab_key,
 )
 from ipalib.x509_attestation.cert import _is_fips_mode
+from ipalib.x509_attestation.asn1 import encode_workload_identity_context
 from ipalib.x509_attestation.gss import GSS_KRB5_NT_X509_CERT
 from ipapython import kerberos as krb5
 
@@ -111,6 +113,8 @@ class IPAWorkloadIdentity:
     user:            Realm-qualified, single-component user principal.
     service_pubkey:  Cryptography public-key object or a path to a PEM
                      public-key or certificate file.
+    oauth2_token:    Required raw OAuth2 user or OBO token.
+    metadata:        Optional string-to-string mapping, copied at construction.
     keytab_path:     Service keytab used for attestation signing; None uses
                      the default keytab. The service TGT must already exist.
 
@@ -124,11 +128,21 @@ class IPAWorkloadIdentity:
         user: str,
         service_pubkey,
         *,
+        oauth2_token: str,
+        metadata: Mapping[str, str] | None = None,
         keytab_path: str | None = None,
     ):
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise TypeError("Workload metadata must be a mapping")
+            metadata = dict(metadata)
+        # Check the complete encoded size before acquiring any credentials.
+        encode_workload_identity_context(oauth2_token, metadata)
         self._user = user
         self._service_pubkey = service_pubkey
         self._keytab_path = keytab_path
+        self._oauth2_token: str | None = oauth2_token
+        self._metadata = metadata
         self._principal: str | None = None
         self._entered = False
         self._service_creds = None
@@ -155,7 +169,11 @@ class IPAWorkloadIdentity:
                 usage="initiate", mechs=[gssapi.MechType.kerberos],
             )
 
-            cert_der = self._build_attestation(str(service_creds.name))
+            try:
+                cert_der = self._build_attestation(str(service_creds.name))
+            finally:
+                self._oauth2_token = None
+                self._metadata = None
             cert_name = gssapi.Name(cert_der, name_type=GSS_KRB5_NT_X509_CERT)
 
             workload_creds = self._workload_creds = service_creds.impersonate(
@@ -191,6 +209,8 @@ class IPAWorkloadIdentity:
         return False
 
     def _cleanup(self):
+        self._oauth2_token = None
+        self._metadata = None
         cache_selection, self._cache_selection = self._cache_selection, None
         cache_context, self._cache_context = self._cache_context, None
         workload_creds, self._workload_creds = self._workload_creds, None
@@ -220,6 +240,7 @@ class IPAWorkloadIdentity:
 
         return build_workload_identity_attestation_cert(
             self._user, _load_public_key(self._service_pubkey), entry,
+            oauth2_token=self._oauth2_token, metadata=self._metadata,
         )
 
 
@@ -227,6 +248,8 @@ def acquire_kerberos_workload_identity(
     user: str,
     service_pubkey,
     *,
+    oauth2_token: str,
+    metadata: Mapping[str, str] | None = None,
     keytab_path: str | None = None,
 ) -> IPAWorkloadIdentity:
     """Create an IPAWorkloadIdentity context without acquiring credentials.
@@ -234,5 +257,6 @@ def acquire_kerberos_workload_identity(
     See IPAWorkloadIdentity for parameters and credential lifetime.
     """
     return IPAWorkloadIdentity(
-        user, service_pubkey, keytab_path=keytab_path,
+        user, service_pubkey, oauth2_token=oauth2_token, metadata=metadata,
+        keytab_path=keytab_path,
     )
