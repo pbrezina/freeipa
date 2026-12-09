@@ -283,6 +283,97 @@ invalid:
     return NULL;
 }
 
+/* Only copy strings that have passed workload_text_valid(). */
+static char *
+workload_text_copy(const ASN1_STRING *value)
+{
+    size_t len = ASN1_STRING_length(value);
+    char *copy = malloc(len + 1);
+
+    if (!copy)
+        return NULL;
+    if (len > 0)
+        memcpy(copy, ASN1_STRING_get0_data(value), len);
+    copy[len] = '\0';
+    return copy;
+}
+
+static void
+workload_text_free(char *value)
+{
+    if (!value)
+        return;
+    OPENSSL_cleanse(value, strlen(value) + 1);
+    free(value);
+}
+
+void
+workload_identity_context_free(struct ipadb_workload_identity_context *context)
+{
+    if (!context)
+        return;
+
+    workload_text_free(context->oauth2_token);
+    for (size_t i = 0; context->metadata && context->metadata[i]; i++) {
+        struct ipadb_workload_metadata_entry *entry = context->metadata[i];
+
+        workload_text_free(entry->key);
+        workload_text_free(entry->value);
+        free(entry);
+    }
+    free(context->metadata);
+    free(context);
+}
+
+krb5_error_code
+workload_identity_context_parse(
+    const WORKLOAD_IDENTITY_CONTEXT *asn1_context,
+    struct ipadb_workload_identity_context **context_out)
+{
+    struct ipadb_workload_identity_context *context;
+
+    *context_out = NULL;
+    if (!workload_identity_context_valid(asn1_context))
+        return KRB5KDC_ERR_PREAUTH_FAILED;
+
+    context = calloc(1, sizeof(*context));
+    if (!context)
+        return ENOMEM;
+    context->oauth2_token = workload_text_copy(asn1_context->oauth2_token);
+    if (!context->oauth2_token)
+        goto nomem;
+
+    if (asn1_context->metadata)
+        context->metadata_count =
+            sk_WORKLOAD_METADATA_ENTRY_num(asn1_context->metadata);
+    context->metadata = calloc(context->metadata_count + 1,
+                                sizeof(*context->metadata));
+    if (!context->metadata)
+        goto nomem;
+    for (size_t i = 0; i < context->metadata_count; i++) {
+        const WORKLOAD_METADATA_ENTRY *asn1_entry =
+            sk_WORKLOAD_METADATA_ENTRY_value(asn1_context->metadata, i);
+        struct ipadb_workload_metadata_entry *entry = calloc(1, sizeof(*entry));
+
+        if (!entry)
+            goto nomem;
+        context->metadata[i] = entry;
+        entry->key = workload_text_copy(asn1_entry->key);
+        if (!entry->key)
+            goto nomem;
+        entry->value = workload_text_copy(asn1_entry->value);
+        if (!entry->value)
+            goto nomem;
+    }
+
+    *context_out = context;
+    return 0;
+
+nomem:
+    workload_identity_context_free(context);
+    return ENOMEM;
+}
+
 typedef struct {
     ASN1_TIME *not_before;
     ASN1_TIME *not_after;
@@ -2059,6 +2150,8 @@ workload_identity_s4u_verify_context(
     const void *svc_context,
     krb5_db_entry **entry_out)
 {
+    const WORKLOAD_IDENTITY_CONTEXT *asn1_context = svc_context;
+    struct ipadb_workload_identity_context *context = NULL;
     krb5_db_entry *user_entry = NULL;
     struct ipadb_e_data *ied = NULL;
     krb5_error_code ret;
@@ -2074,25 +2167,27 @@ workload_identity_s4u_verify_context(
         return KRB5KDC_ERR_CLIENT_NAME_MISMATCH;
     }
 
-    const WORKLOAD_IDENTITY_CONTEXT *context = svc_context;
-    if (!workload_identity_context_valid(context))
-        return KRB5KDC_ERR_PREAUTH_FAILED;
+    ret = workload_identity_context_parse(asn1_context, &context);
+    if (ret)
+        return ret;
 
     ret = s4u_lookup_cert_user(kcontext, cert, hint_princ, flags,
                                &user_entry, &ied);
     if (ret) {
-        return ret;
+        goto done;
     }
 
     ret = ipadb_make_workload_identity_principal(kcontext, user_entry);
     if (ret) {
         ipadb_free_principal(kcontext, user_entry);
-        return ret;
+        goto done;
     }
 
     *entry_out = user_entry;
 
-    return 0;
+done:
+    workload_identity_context_free(context);
+    return ret;
 }
 
 /* ------------------------------------------------------------------ *

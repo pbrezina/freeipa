@@ -738,6 +738,187 @@ static void test_workload_context_codec(void **state)
         (const unsigned char *)"", 0));
 }
 
+static void test_workload_context_parse(void **state)
+{
+    static const struct {
+        const char *hex;
+        const char *token;
+        const char *key;
+        const char *value;
+    } vectors[] = {
+        {
+            "3030020100040c6f70617175652d746f6b656ea01d301b"
+            "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+            "opaque-token", "agent", "a=b\nx",
+        },
+        {
+            "3034020100040b6f70617175652df09f9492a022302030130c04636cc3a9"
+            "0c0b68c3a96c6c6f20f09f8c8d30090c05656d7074790c00",
+            "opaque-\xf0\x9f\x94\x92", "cl\xc3\xa9",
+            "h\xc3\xa9llo \xf0\x9f\x8c\x8d",
+        },
+    };
+
+    (void)state;
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        for (int reverse = 0; reverse < 2; reverse++) {
+            long len;
+            unsigned char *der = OPENSSL_hexstr2buf(vectors[i].hex, &len);
+            WORKLOAD_IDENTITY_CONTEXT *asn1_context;
+            struct ipadb_workload_identity_context *context = NULL;
+            size_t value_index = reverse ? 1 : 0;
+            size_t empty_index = reverse ? 0 : 1;
+
+            assert_non_null(der);
+            asn1_context = decode_workload_identity_context(der, len);
+            assert_non_null(asn1_context);
+            if (reverse) {
+                WORKLOAD_METADATA_ENTRY *first =
+                    sk_WORKLOAD_METADATA_ENTRY_shift(asn1_context->metadata);
+
+                assert_true(sk_WORKLOAD_METADATA_ENTRY_push(
+                    asn1_context->metadata, first) > 0);
+            }
+            assert_int_equal(
+                workload_identity_context_parse(asn1_context, &context), 0);
+            assert_non_null(context);
+            assert_true((const unsigned char *)context->oauth2_token !=
+                        ASN1_STRING_get0_data(asn1_context->oauth2_token));
+            assert_int_equal(context->metadata_count, 2);
+            assert_non_null(context->metadata);
+            for (size_t j = 0; j < context->metadata_count; j++) {
+                const WORKLOAD_METADATA_ENTRY *entry =
+                    sk_WORKLOAD_METADATA_ENTRY_value(asn1_context->metadata, j);
+                const struct ipadb_workload_metadata_entry *native_entry =
+                    context->metadata[j];
+
+                assert_non_null(native_entry);
+                assert_true((const unsigned char *)native_entry->key !=
+                            ASN1_STRING_get0_data(entry->key));
+                assert_true((const unsigned char *)native_entry->value !=
+                            ASN1_STRING_get0_data(entry->value));
+            }
+            /* Native strings remain valid after the ASN.1 input is freed. */
+            WORKLOAD_IDENTITY_CONTEXT_free(asn1_context);
+            OPENSSL_clear_free(der, len);
+
+            assert_string_equal(context->oauth2_token, vectors[i].token);
+            assert_string_equal(context->metadata[value_index]->key,
+                                vectors[i].key);
+            assert_string_equal(context->metadata[value_index]->value,
+                                vectors[i].value);
+            assert_string_equal(context->metadata[empty_index]->key, "empty");
+            assert_string_equal(context->metadata[empty_index]->value, "");
+            assert_null(context->metadata[context->metadata_count]);
+            workload_identity_context_free(context);
+        }
+    }
+}
+
+static void test_workload_context_parse_empty_metadata(void **state)
+{
+    static const char *vectors[] = {
+        "3011020100040c6f70617175652d746f6b656e",
+        "3015020100040c6f70617175652d746f6b656ea0023000",
+    };
+
+    (void)state;
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        long len;
+        unsigned char *der = OPENSSL_hexstr2buf(vectors[i], &len);
+        WORKLOAD_IDENTITY_CONTEXT *asn1_context;
+        struct ipadb_workload_identity_context *context = NULL;
+
+        assert_non_null(der);
+        asn1_context = decode_workload_identity_context(der, len);
+        assert_non_null(asn1_context);
+        assert_int_equal(
+            workload_identity_context_parse(asn1_context, &context), 0);
+        assert_non_null(context);
+        assert_string_equal(context->oauth2_token, "opaque-token");
+        assert_int_equal(context->metadata_count, 0);
+        assert_non_null(context->metadata);
+        assert_null(context->metadata[0]);
+        workload_identity_context_free(context);
+        WORKLOAD_IDENTITY_CONTEXT_free(asn1_context);
+        OPENSSL_clear_free(der, len);
+    }
+}
+
+static void test_workload_context_parse_invalid(void **state)
+{
+    static const char *vectors[] = {
+        "30050201000400",                   /* Empty token */
+        "30080201010403616263",             /* Unknown version */
+        "30080201ff0403616263",             /* Negative version */
+        "30080201000403610062",             /* Embedded NUL */
+        "30070201000402c080",               /* Invalid UTF-8 */
+        "300c020100040742656172657220",     /* Bearer prefix */
+        "30120201000403616263a008300630040c000c00", /* Empty key */
+        "3018020100040174a010300e30050c016b0c0030050c016b0c00", /* Duplicate */
+    };
+    struct ipadb_workload_identity_context sentinel = { 0 };
+    struct ipadb_workload_identity_context *context = &sentinel;
+    WORKLOAD_IDENTITY_CONTEXT *asn1_context = WORKLOAD_IDENTITY_CONTEXT_new();
+
+    (void)state;
+    assert_int_equal(workload_identity_context_parse(NULL, &context),
+                     KRB5KDC_ERR_PREAUTH_FAILED);
+    assert_null(context);
+    assert_non_null(asn1_context);
+    context = &sentinel;
+    assert_int_equal(workload_identity_context_parse(asn1_context, &context),
+                     KRB5KDC_ERR_PREAUTH_FAILED);
+    assert_null(context);
+    WORKLOAD_IDENTITY_CONTEXT_free(asn1_context);
+
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        long len;
+        unsigned char *der = OPENSSL_hexstr2buf(vectors[i], &len);
+        const unsigned char *p = der;
+
+        assert_non_null(der);
+        /* Bypass the validating decoder to exercise the parser's checks. */
+        asn1_context = d2i_WORKLOAD_IDENTITY_CONTEXT(NULL, &p, len);
+        assert_non_null(asn1_context);
+        assert_ptr_equal(p, der + len);
+        context = &sentinel;
+        assert_int_equal(
+            workload_identity_context_parse(asn1_context, &context),
+            KRB5KDC_ERR_PREAUTH_FAILED);
+        assert_null(context);
+        WORKLOAD_IDENTITY_CONTEXT_free(asn1_context);
+        OPENSSL_clear_free(der, len);
+    }
+}
+
+static void test_workload_context_free(void **state)
+{
+    struct ipadb_workload_identity_context *context;
+
+    (void)state;
+    workload_identity_context_free(NULL);
+
+    context = calloc(1, sizeof(*context));
+    assert_non_null(context);
+    workload_identity_context_free(context);
+
+    context = calloc(1, sizeof(*context));
+    assert_non_null(context);
+    context->oauth2_token = strdup("opaque-token");
+    assert_non_null(context->oauth2_token);
+    context->metadata_count = 2;
+    context->metadata = calloc(context->metadata_count + 1,
+                                sizeof(*context->metadata));
+    assert_non_null(context->metadata);
+    context->metadata[0] = calloc(1, sizeof(*context->metadata[0]));
+    assert_non_null(context->metadata[0]);
+    context->metadata[0]->key = strdup("agent");
+    assert_non_null(context->metadata[0]->key);
+    /* An entry whose value allocation failed, followed by unallocated slots. */
+    workload_identity_context_free(context);
+}
+
 static void test_workload_metadata(void **state)
 {
     /* SEQUENCE { SEQUENCE { UTF8String "agent", UTF8String "a=b" } } */
@@ -2183,6 +2364,10 @@ s4u_x509_wi_tests(size_t *count)
         cmocka_unit_test(test_workload_context_vector),
         cmocka_unit_test(test_workload_metadata),
         cmocka_unit_test(test_workload_context_codec),
+        cmocka_unit_test(test_workload_context_parse),
+        cmocka_unit_test(test_workload_context_parse_empty_metadata),
+        cmocka_unit_test(test_workload_context_parse_invalid),
+        cmocka_unit_test(test_workload_context_free),
         cmocka_unit_test(test_workload_plaintext_validation),
         cmocka_unit_test(test_workload_identity_mismatch),
         cmocka_unit_test(test_workload_identity_named_hint),

@@ -94,6 +94,33 @@ bool workload_identity_context_valid(const WORKLOAD_IDENTITY_CONTEXT *context);
 WORKLOAD_IDENTITY_CONTEXT *decode_workload_identity_context(
     const unsigned char *data, size_t len);
 
+struct ipadb_workload_metadata_entry {
+    char *key;
+    char *value;
+};
+
+/* Owns all strings and entries. metadata is always NULL-terminated, including
+ * for absent or empty metadata. metadata_count excludes the terminating NULL.
+ */
+struct ipadb_workload_identity_context {
+    char *oauth2_token;
+    size_t metadata_count;
+    struct ipadb_workload_metadata_entry **metadata;
+};
+
+/* Borrow an ASN.1-decoded context and return independent, NUL-terminated UTF-8
+ * copies in metadata order. Return KRB5KDC_ERR_PREAUTH_FAILED on validation
+ * failure or ENOMEM on conversion allocation failure; leave *context_out NULL
+ * on error. Free the result with workload_identity_context_free(). */
+krb5_error_code workload_identity_context_parse(
+    const WORKLOAD_IDENTITY_CONTEXT *asn1_context,
+    struct ipadb_workload_identity_context **context_out);
+
+/* Securely clear strings and free a native context, including partially
+ * constructed contexts. NULL is accepted. */
+void workload_identity_context_free(
+    struct ipadb_workload_identity_context *context);
+
 /* ------------------------------------------------------------------ *
  * ASN.1 type definitions for the custom X.509 extensions.
  *
