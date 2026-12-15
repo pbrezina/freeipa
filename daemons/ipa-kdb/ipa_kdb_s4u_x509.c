@@ -2775,6 +2775,15 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
 
     /* Resolve user principal and populate e_data via service handler */
     ret = h->verify_context(kcontext, h, cert, princ, flags, svc_ctx, entry_out);
+    if (ret == 0 && *entry_out != NULL && !h->encrypted_context &&
+        ipadb_is_workload_identity_principal(kcontext, (*entry_out)->princ)) {
+        /* A fresh SSH/other attestation proves the BOT name, not its
+         * originating workload context. Never invent replacement claims. */
+        ipadb_free_principal(kcontext, *entry_out);
+        *entry_out = NULL;
+        ret = KRB5KDC_ERR_POLICY;
+        goto done;
+    }
     if (ret == 0 && h->encrypted_context) {
         struct ipadb_e_data *ied = NULL;
 
@@ -2784,6 +2793,8 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
                 ied->wi_claims, CLAIMS_SOURCE_TYPE_AD,
                 IPA_WI_CLAIM_SERVICE_PRINCIPAL, principal_str);
         }
+        if (ret == 0)
+            ret = ipadb_wi_claims_validate(ied->wi_claims);
         if (ret) {
             ipadb_free_principal(kcontext, *entry_out);
             *entry_out = NULL;

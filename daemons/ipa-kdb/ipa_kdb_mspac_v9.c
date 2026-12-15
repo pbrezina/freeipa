@@ -51,19 +51,51 @@ ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
     bool is_as_req = flags & CLIENT_REFERRALS_FLAGS;
     bool is_pac_creation = false;
     const char *stmsg = NULL;
+#ifdef BUILD_IPA_S4U_X509
+    bool is_wi = client != NULL &&
+                 ipadb_is_workload_identity_principal(context, client->princ);
+
+    if (client == NULL && old_pac != NULL &&
+        ipadb_wi_claims_check_pac(context, old_pac) == 0)
+        is_wi = true;
+#endif
 
     /* Thin cross-realm referral entries (returned for out-of-realm users
      * during AS-REQ realm discovery) carry no e_data.  There is nothing to
      * put in a PAC; skip PAC generation and let the KDC issue the referral
      * TGT without authorization data. */
-    if (client != NULL && client->e_data == NULL)
+    if (client != NULL && client->e_data == NULL) {
+#ifdef BUILD_IPA_S4U_X509
+        if (is_wi)
+            return KRB5KDC_ERR_POLICY;
+#endif
         return 0;
+    }
 
     if (is_as_req) {
         get_authz_data_types(context, client, &with_pac, &with_pad);
     } else {
         get_authz_data_types(context, server, &with_pac, &with_pad);
     }
+
+#ifdef BUILD_IPA_S4U_X509
+    if (is_wi) {
+        struct ipadb_e_data *ied = NULL;
+
+        if (!with_pac ||
+            (server->attributes & KRB5_KDB_NO_AUTH_DATA_REQUIRED))
+            return KRB5KDC_ERR_POLICY;
+        if (flags & KRB5_KDB_FLAG_PROTOCOL_TRANSITION) {
+            if (client == NULL || ipadb_get_edata(client, &ied) != 0)
+                return KRB5KDC_ERR_POLICY;
+            kerr = ipadb_wi_claims_validate(ied->wi_claims);
+        } else {
+            kerr = ipadb_wi_claims_check_pac(context, old_pac);
+        }
+        if (kerr)
+            return kerr;
+    }
+#endif
 
     if (with_pad) {
         krb5_klog_syslog(LOG_ERR, "PAD authorization data is requested but " \
@@ -171,6 +203,12 @@ ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
     }
 
     if (kerr == ENOENT) {
+#ifdef BUILD_IPA_S4U_X509
+        if (is_wi) {
+            kerr = KRB5KDC_ERR_POLICY;
+            goto done;
+        }
+#endif
         /* MS-PAC generator not initialized; proceed without PAC. */
         warn_mspac_unavailable(is_pac_creation);
         kerr = 0;
@@ -262,5 +300,20 @@ ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
     }
 
 done:
+#ifdef BUILD_IPA_S4U_X509
+    if (kerr == 0 && is_wi) {
+        krb5_data logon = { 0 };
+
+        kerr = krb5_pac_get_buffer(context, new_pac,
+                                   KRB5_PAC_LOGON_INFO, &logon);
+        if (kerr == 0 && logon.length == 0)
+            kerr = KRB5KDC_ERR_POLICY;
+        krb5_free_data_contents(context, &logon);
+        if (kerr == ENOENT)
+            kerr = KRB5KDC_ERR_POLICY;
+        if (kerr == 0)
+            kerr = ipadb_wi_claims_check_pac(context, new_pac);
+    }
+#endif
     return kerr;
 }

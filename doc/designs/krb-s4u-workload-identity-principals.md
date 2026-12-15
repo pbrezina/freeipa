@@ -448,6 +448,21 @@ multiple delegation hops. It does not replace the original service or request
 with the delegating service's identity. SSSD consumer support and context
 recovery for fresh S4U2Self acquisition remain separate integration work.
 
+Workload issuance fails closed when mandatory claims are missing, malformed,
+duplicated, multivalued, empty, incorrectly sourced, or use an unsupported
+profile version. The uncompressed claims buffer is limited to 1 MiB and 4096
+entries, with bounded decoder allocations. These are structural safeguards,
+not metadata-content policy.
+
+The KDB TGS-policy callback rejects workload requests when PACs are disabled
+by the realm or target, or when the subject ticket has no PAC. Ambiguous
+duplicate `disable_pac` settings are rejected for workload requests. Initial
+S4U2Self requires a PAC in the service's TGT so MIT invokes PAC issuance;
+S4U2Proxy additionally requires valid IPA claims in the evidence PAC.
+The PAC hook rejects generation failures and verifies the outgoing PAC has
+both logon information and the complete claims profile. Ordinary ticket
+issuance retains its existing behavior.
+
 The OAuth2 bearer token is used for validation at issuance. It must not be
 included in downstream workload identity context or audit logs.
 
@@ -484,9 +499,8 @@ user's realm-qualified principal.
 Workload identity resolution searches active local IPA users by the UID
 embedded in a strictly parsed workload identity principal name and loads the
 original user's KDB entry. It preserves the complete requested workload identity
-principal, including its random suffix. Thus an SSH attestation naming a
-workload identity obtains credentials for the same workload identity rather
-than the original user or a newly generated workload identity.
+principal, including its random suffix. Resolution alone does not recover
+the workload's originating claims and cannot authorize fresh issuance.
 
 This resolution is available to the certificate-attestation lookup and to
 constrained-delegation client lookups. Ordinary AS/password, server-principal,
@@ -496,7 +510,8 @@ The current MIT KDC passes the same `CLIENT` lookup flag for ordinary AS/passwor
 and certificate-less S4U2Self requests, without passing `PROTOCOL_TRANSITION` at
 that lookup. Resolving all `CLIENT` requests would also expose the original
 user's account and key data to AS lookups under the workload name.
-Certificate-based S4U2Self has a separate callback and supports SSH reacquisition.
+Certificate-based S4U2Self has a separate callback, but SSH reacquisition is
+currently rejected because it cannot supply the originating claims.
 A workload identity certificate's AS realm-discovery request receives
 `PREAUTH_REQUIRED` without an original-user account entry, so discovery cannot
 expose the user's login credentials.
@@ -521,11 +536,13 @@ SSH authenticates the incoming workload identity ticket, then uses its own
 service credentials to submit an attestation naming that workload identity. The
 new S4U2Self request does not automatically carry the incoming ticket as
 evidence. Workload identity parsing and user mapping do not prove prior
-issuance or expiry; this intermediate implementation relies on the existing
-attestation trust model. Issuance/expiry proof and UID reuse remain unresolved,
-and no process-local workload identity registry is introduced.
+issuance or expiry. Such fresh S4U2Self requests are now rejected rather than
+issuing a workload ticket without its mandatory claims. Context recovery,
+issuance/expiry proof and UID reuse remain unresolved, and no process-local
+workload identity registry is introduced.
 
-Encrypted workload context carries the required token and optional metadata.
+Encrypted workload context carries the required token and service request ID,
+and optional metadata. The KDC puts only the token-free context into PAC claims.
 This intermediate implementation trusts the existing service attestation and
 is not the production token exchange described above. Workload identity
 lifetime and collision handling remain TODO.
@@ -604,6 +621,10 @@ schema or domain-level requirements.
 | Empty plaintext/token, duplicate metadata keys, invalid UTF-8, malformed or non-DER plaintext | Issuance is rejected even when GCM authentication succeeds |
 | Encoded workload plaintext at or above the size limit | Exactly 16 KiB is accepted; larger inputs are rejected without truncation |
 | Metadata changed by the caller after context construction | The acquisition uses the original snapshot |
+| S4U2Proxy across multiple hops | The original client-claims buffer is preserved byte-for-byte |
+| Missing or malformed mandatory PAC claims | Workload issuance is rejected |
+| Realm or target suppresses PACs, or service TGT has no PAC | Workload issuance is rejected |
+| Fresh SSH S4U2Self without originating workload context | Issuance is rejected |
 
 Context propagation, lifetime, and mixed-version scenarios will be added when
 their TODOs are resolved.

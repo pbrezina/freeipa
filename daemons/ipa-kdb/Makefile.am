@@ -61,7 +61,8 @@ endif
 
 if BUILD_IPA_S4U_X509
 ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_s4u_x509.h \
-	ipa_kdb_workload_identity.c ipa_kdb_claims.c ipa_kdb_claims.h
+	ipa_kdb_workload_identity.c ipa_kdb_claims.c ipa_kdb_claims.h \
+	ipa_kdb_wi_policy.c
 endif
 
 ipadb_la_LDFLAGS = 		\
@@ -127,7 +128,7 @@ endif
 
 if BUILD_IPA_S4U_X509
 ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c \
-	ipa_kdb_claims.c
+	ipa_kdb_claims.c ipa_kdb_wi_policy.c
 endif
 
 ipa_kdb_tests_CFLAGS = $(CMOCKA_CFLAGS)

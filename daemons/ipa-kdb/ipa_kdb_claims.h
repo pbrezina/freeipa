@@ -17,6 +17,8 @@
 #define IPA_WI_CLAIM_SERVICE_REQUEST_ID "ipa://service_request_id"
 #define IPA_WI_CLAIM_SERVICE_DATA "ipa://service_data/"
 #define IPA_WI_CLAIMS_VERSION UINT64_C(1)
+#define IPA_WI_CLAIMS_MAX_SIZE (1024 * 1024)
+#define IPA_WI_CLAIMS_MAX_COUNT 4096
 
 /*
  * Samba exports these public NDR routines from libndr-krb5pac, but does not
@@ -38,5 +40,7 @@ krb5_error_code ipadb_claims_add_uint64(struct CLAIMS_SET *claims,
                                       const char *id, uint64_t value);
 krb5_error_code ipadb_claims_add_pac(krb5_context context, krb5_pac pac,
                                    struct CLAIMS_SET *claims);
+krb5_error_code ipadb_wi_claims_validate(const struct CLAIMS_SET *claims);
+krb5_error_code ipadb_wi_claims_check_pac(krb5_context context, krb5_pac pac);
 
 #endif /* IPA_KDB_CLAIMS_H */

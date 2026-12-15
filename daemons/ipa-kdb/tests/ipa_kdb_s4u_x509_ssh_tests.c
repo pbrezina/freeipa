@@ -714,11 +714,17 @@ static void run_full_pipeline_test(int fips_mode,
 
     /* ---- Verify results ---- */
 
-    assert_int_equal(ret, 0);
-    assert_non_null(entry_out);
+    struct ipadb_e_data *ied = &user_ied;
 
-    struct ipadb_e_data *ied = (struct ipadb_e_data *)entry_out->e_data;
-
+    if (workload) {
+        /* The fresh attestation cannot recover the originating WI claims. */
+        assert_int_equal(ret, KRB5KDC_ERR_POLICY);
+        assert_null(entry_out);
+    } else {
+        assert_int_equal(ret, 0);
+        assert_non_null(entry_out);
+        assert_ptr_equal(entry_out->e_data, ied);
+    }
     assert_non_null(ied);
     assert_int_equal(ied->magic, IPA_E_DATA_MAGIC);
     assert_non_null(ied->s4u);
@@ -735,8 +741,8 @@ static void run_full_pipeline_test(int fips_mode,
     assert_string_equal(ied->s4u->ssh_client_address, "192.168.1.100:22");
 
     if (workload) {
-        assert_true(krb5_principal_compare(kctx, workload, entry_out->princ));
-        assert_ptr_equal(entry_out->e_data, &user_ied);
+        assert_true(krb5_principal_compare(kctx, workload,
+                                           fake_user_entry.princ));
         assert_string_equal(user_ied.entry_dn,
                             "uid=alice,cn=users,cn=accounts,dc=example,dc=com");
         assert_null(g_expected_principal);

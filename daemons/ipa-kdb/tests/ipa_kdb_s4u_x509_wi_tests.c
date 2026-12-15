@@ -581,7 +581,7 @@ static void run_workload_identity_pipeline(
         assert_int_equal(user_ied.wi_claims->claims_arrays[1].claims_count, 1);
     }
 
-    /* A fresh SSH attestation must retain this exact issued principal. */
+    /* Fresh SSH acquisition without originating claims must be rejected. */
     s4u_x509_test_ssh_reuse(entry_out->princ, fips_mode);
 
 cleanup:

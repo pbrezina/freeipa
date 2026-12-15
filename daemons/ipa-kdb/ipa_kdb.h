@@ -283,6 +283,9 @@ ipadb_get_edata(krb5_db_entry *entry, struct ipadb_e_data **ied)
 }
 
 struct ipadb_context *ipadb_get_context(krb5_context kcontext);
+krb5_error_code ipadb_wi_check_policy_tgs(
+    krb5_context context, krb5_kdc_req *request, krb5_db_entry *server,
+    krb5_ticket *ticket, const char **status, krb5_pa_data ***e_data);
 int ipadb_get_connection(struct ipadb_context *ipactx);
 
 /* COMMON LDAP FUNCTIONS */

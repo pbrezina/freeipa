@@ -38,6 +38,8 @@
 #include "ipa_kdb_mspac_trusts.h"
 #ifdef BUILD_IPA_S4U_X509
 #include "ipa_kdb_claims.h"
+#include "ipa_kdb_s4u_x509.h"
+#include <profile.h>
 #endif
 
 #define NFS_PRINC_STRING "nfs/fully.qualified.host.name@REALM.NAME"
@@ -1525,6 +1527,221 @@ static void test_wi_lookup_contexts(void **state)
 #endif
 
 #ifdef BUILD_IPA_S4U_X509
+static void assert_wi_policy(krb5_context context, krb5_kdc_req *request,
+                             krb5_db_entry *server, krb5_ticket *header,
+                             krb5_error_code expected)
+{
+    const char *status = NULL;
+    krb5_pa_data **e_data = NULL;
+
+    assert_int_equal(ipadb_wi_check_policy_tgs(
+        context, request, server, header, &status, &e_data), expected);
+    assert_null(e_data);
+    if (expected)
+        assert_non_null(status);
+    else
+        assert_null(status);
+}
+
+static void check_wi_delegation_policy(krb5_context context, krb5_pac pac,
+                                       krb5_db_entry *client,
+                                       krb5_db_entry *server)
+{
+    unsigned char keybytes[32] = { 0 };
+    krb5_keyblock key = {
+        .enctype = ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+        .length = sizeof(keybytes), .contents = keybytes,
+    };
+    krb5_data encoded = { 0 };
+    krb5_authdata ad = { .ad_type = KRB5_AUTHDATA_WIN2K_PAC };
+    krb5_authdata *authdata[] = { &ad, NULL };
+    krb5_enc_tkt_part enc = {
+        .client = client->princ, .authorization_data = authdata,
+    };
+    krb5_ticket evidence = { .enc_part2 = &enc };
+    krb5_ticket *second_ticket[] = { &evidence, NULL };
+    krb5_kdc_req request = {
+        .kdc_options = KDC_OPT_CNAME_IN_ADDL_TKT,
+        .second_ticket = second_ticket,
+    };
+    profile_t profile;
+    krb5_context disabled;
+    const char *names[] = { "realms", "EXAMPLE.COM", "disable_pac", NULL };
+
+    assert_int_equal(krb5_pac_sign(context, pac, 0, client->princ,
+                                  &key, &key, &encoded), 0);
+    ad.contents = (unsigned char *)encoded.data;
+    ad.length = encoded.length;
+    assert_wi_policy(context, &request, server, NULL, 0);
+    server->attributes |= KRB5_KDB_NO_AUTH_DATA_REQUIRED;
+    assert_wi_policy(context, &request, server, NULL, KRB5KDC_ERR_POLICY);
+    server->attributes &= ~KRB5_KDB_NO_AUTH_DATA_REQUIRED;
+
+    enc.authorization_data = NULL;
+    assert_wi_policy(context, &request, server, NULL, KRB5KDC_ERR_POLICY);
+    enc.authorization_data = authdata;
+
+    assert_int_equal(profile_init(NULL, &profile), 0);
+    assert_int_equal(profile_add_relation(profile, names, "true"), 0);
+    assert_int_equal(krb5_init_context_profile(profile, 0, &disabled), 0);
+    assert_int_equal(krb5_set_default_realm(disabled, "EXAMPLE.COM"), 0);
+    assert_wi_policy(disabled, &request, server, NULL, KRB5KDC_ERR_POLICY);
+    krb5_free_context(disabled);
+    assert_int_equal(profile_add_relation(profile, names, "false"), 0);
+    assert_int_equal(krb5_init_context_profile(profile, 0, &disabled), 0);
+    assert_int_equal(krb5_set_default_realm(disabled, "EXAMPLE.COM"), 0);
+    assert_wi_policy(disabled, &request, server, NULL, KRB5KDC_ERR_POLICY);
+    krb5_free_context(disabled);
+    profile_release(profile);
+
+    /* An ordinary client's delegation does not acquire WI requirements. */
+    assert_int_equal(krb5_parse_name(context, "alice@EXAMPLE.COM",
+                                     &enc.client), 0);
+    enc.authorization_data = NULL;
+    assert_wi_policy(context, &request, server, NULL, 0);
+    krb5_free_principal(context, enc.client);
+    krb5_free_data_contents(context, &encoded);
+}
+
+static krb5_data wrap_der(TALLOC_CTX *ctx, int tag, int xclass,
+                          bool constructed, const void *data, size_t length)
+{
+    krb5_data encoded = {
+        .length = ASN1_object_size(constructed, length, tag),
+    };
+    unsigned char *p;
+
+    encoded.data = talloc_array(ctx, char, encoded.length);
+    assert_non_null(encoded.data);
+    p = (unsigned char *)encoded.data;
+    ASN1_put_object(&p, constructed, length, tag, xclass);
+    memcpy(p, data, length);
+    return encoded;
+}
+
+static krb5_pa_data workload_padata(TALLOC_CTX *ctx)
+{
+    /* Independent minimal MS-SFU encoding. The policy hook only classifies
+     * this certificate; the KDC has already verified the attestation. */
+    static const unsigned char prefix[] = {
+        0xa0, 3, 2, 1, 0, 0xa2, 13, 0x1b, 11,
+        'E', 'X', 'A', 'M', 'P', 'L', 'E', '.', 'C', 'O', 'M',
+    };
+    static const unsigned char checksum[] = {
+        0xa1, 11, 0x30, 9, 0xa0, 3, 2, 1, 0, 0xa1, 2, 4, 0,
+    };
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    X509 *cert = X509_new();
+    X509_NAME *name;
+    ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
+    ASN1_OCTET_STRING *value = ASN1_OCTET_STRING_new();
+    X509_EXTENSION *extension;
+    unsigned char *der = NULL;
+    unsigned char *contents;
+    krb5_data part, user, outer;
+    int length;
+
+    assert_non_null(key);
+    assert_non_null(cert);
+    assert_non_null(oid);
+    assert_non_null(value);
+    assert_int_equal(X509_set_version(cert, 2), 1);
+    assert_int_equal(ASN1_INTEGER_set(X509_get_serialNumber(cert), 1), 1);
+    assert_non_null(X509_gmtime_adj(X509_getm_notBefore(cert), 0));
+    assert_non_null(X509_gmtime_adj(X509_getm_notAfter(cert), 60));
+    name = X509_NAME_new();
+    assert_non_null(name);
+    assert_int_equal(X509_NAME_add_entry_by_txt(
+        name, "CN", MBSTRING_ASC, (const unsigned char *)"alice", -1, -1, 0), 1);
+    assert_int_equal(X509_set_subject_name(cert, name), 1);
+    assert_int_equal(X509_set_issuer_name(cert, name), 1);
+    assert_int_equal(X509_set_pubkey(cert, key), 1);
+    assert_int_equal(ASN1_OCTET_STRING_set(
+        value, (const unsigned char *)"\x30\x00", 2), 1);
+    extension = X509_EXTENSION_create_by_OBJ(NULL, oid, 0, value);
+    assert_non_null(extension);
+    assert_int_equal(X509_add_ext(cert, extension, -1), 1);
+    assert_true(X509_sign(cert, key, EVP_sha256()) > 0);
+    length = i2d_X509(cert, &der);
+    assert_true(length > 0);
+    part = wrap_der(ctx, V_ASN1_OCTET_STRING, V_ASN1_UNIVERSAL,
+                     false, der, length);
+    part = wrap_der(ctx, 3, V_ASN1_CONTEXT_SPECIFIC,
+                     true, part.data, part.length);
+    contents = talloc_array(ctx, unsigned char, sizeof(prefix) + part.length);
+    assert_non_null(contents);
+    memcpy(contents, prefix, sizeof(prefix));
+    memcpy(contents + sizeof(prefix), part.data, part.length);
+    user = wrap_der(ctx, V_ASN1_SEQUENCE, V_ASN1_UNIVERSAL,
+                     true, contents, sizeof(prefix) + part.length);
+    user = wrap_der(ctx, 0, V_ASN1_CONTEXT_SPECIFIC,
+                     true, user.data, user.length);
+    contents = talloc_array(ctx, unsigned char, user.length + sizeof(checksum));
+    assert_non_null(contents);
+    memcpy(contents, user.data, user.length);
+    memcpy(contents + user.length, checksum, sizeof(checksum));
+    outer = wrap_der(ctx, V_ASN1_SEQUENCE, V_ASN1_UNIVERSAL,
+                      true, contents, user.length + sizeof(checksum));
+    OPENSSL_free(der);
+    X509_EXTENSION_free(extension);
+    ASN1_OCTET_STRING_free(value);
+    ASN1_OBJECT_free(oid);
+    X509_free(cert);
+    X509_NAME_free(name);
+    EVP_PKEY_free(key);
+    return (krb5_pa_data) {
+        .pa_type = KRB5_PADATA_S4U_X509_USER,
+        .length = outer.length, .contents = (unsigned char *)outer.data,
+    };
+}
+
+static void test_wi_initial_pac_policy(void **state)
+{
+    struct test_ctx *test = *state;
+    TALLOC_CTX *ctx = talloc_new(NULL);
+    char *authz_data[] = { "MS-PAC", NULL };
+    struct ipadb_e_data ied = {
+        .magic = IPA_E_DATA_MAGIC, .authz_data = authz_data,
+    };
+    krb5_db_entry server = { .e_data = (krb5_octet *)&ied };
+    krb5_pa_data pa = workload_padata(ctx);
+    krb5_pa_data *padata[] = { &pa, NULL };
+    krb5_kdc_req request = { .padata = padata };
+    krb5_enc_tkt_part enc = { 0 };
+    krb5_ticket header = { .enc_part2 = &enc };
+    krb5_pac pac;
+    unsigned char keybytes[32] = { 0 };
+    krb5_keyblock key = {
+        .enctype = ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+        .length = sizeof(keybytes), .contents = keybytes,
+    };
+    krb5_authdata ad = { .ad_type = KRB5_AUTHDATA_WIN2K_PAC };
+    krb5_authdata *authdata[] = { &ad, NULL };
+    krb5_data encoded = { 0 };
+
+    assert_int_equal(krb5_parse_name(test->krb5_ctx, NON_NFS_PRINC_STRING,
+                                     &server.princ), 0);
+    assert_wi_policy(test->krb5_ctx, &request, &server, &header,
+                      KRB5KDC_ERR_POLICY);
+    assert_int_equal(krb5_pac_init(test->krb5_ctx, &pac), 0);
+    assert_int_equal(krb5_pac_sign(test->krb5_ctx, pac, 0, server.princ,
+                                  &key, &key, &encoded), 0);
+    ad.contents = (unsigned char *)encoded.data;
+    ad.length = encoded.length;
+    enc.authorization_data = authdata;
+    /* The service TGT need not itself contain workload claims. */
+    assert_wi_policy(test->krb5_ctx, &request, &server, &header, 0);
+    authz_data[0] = "NONE";
+    assert_wi_policy(test->krb5_ctx, &request, &server, &header,
+                      KRB5KDC_ERR_POLICY);
+    request.padata = NULL;
+    assert_wi_policy(test->krb5_ctx, &request, &server, &header, 0);
+    krb5_pac_free(test->krb5_ctx, pac);
+    krb5_free_data_contents(test->krb5_ctx, &encoded);
+    krb5_free_principal(test->krb5_ctx, server.princ);
+    talloc_free(ctx);
+}
+
 static void test_wi_pac_delegation(void **state)
 {
     struct test_ctx *test_ctx = *state;
@@ -1600,6 +1817,25 @@ static void test_wi_pac_delegation(void **state)
         old_pac = new_pac;
         new_pac = NULL;
     }
+    check_wi_delegation_policy(context, old_pac, &client, &server);
+
+    /* Configuration and missing context must not produce context-free BOTs. */
+    assert_int_equal(krb5_pac_init(context, &new_pac), 0);
+    authz_data[0] = "NONE";
+    assert_int_equal(ipadb_v9_issue_pac(
+        context, KRB5_KDB_FLAG_CONSTRAINED_DELEGATION,
+        &client, NULL, &server, NULL, 0, old_pac, new_pac, NULL),
+        KRB5KDC_ERR_POLICY);
+    authz_data[0] = "MS-PAC";
+    assert_int_equal(ipadb_v9_issue_pac(
+        context, KRB5_KDB_FLAG_PROTOCOL_TRANSITION,
+        &client, NULL, &server, NULL, 0, old_pac, new_pac, NULL),
+        KRB5KDC_ERR_POLICY);
+    assert_int_equal(ipadb_v9_issue_pac(
+        context, KRB5_KDB_FLAG_CONSTRAINED_DELEGATION,
+        &client, NULL, &server, NULL, 0, new_pac, new_pac, NULL),
+        KRB5KDC_ERR_POLICY);
+    krb5_pac_free(context, new_pac);
 
     krb5_free_data_contents(context, &original);
     krb5_pac_free(context, old_pac);
@@ -1614,6 +1850,8 @@ int main(int argc, const char *argv[])
     const struct CMUnitTest tests[] = {
 #ifdef BUILD_IPA_S4U_X509
         cmocka_unit_test_setup_teardown(test_wi_pac_delegation,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wi_initial_pac_policy,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_wi_lookup_contexts,
                                         setup, teardown),

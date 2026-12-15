@@ -862,6 +862,7 @@ kdb_vftabl kdb_function_table = {
     .free_principal_e_data = ipadb_free_principal_e_data,
 #ifdef BUILD_IPA_S4U_X509
     .get_s4u_x509_principal = ipadb_get_s4u_x509_principal,
+    .check_policy_tgs = ipadb_wi_check_policy_tgs,
 #else
     .get_s4u_x509_principal = NULL,
 #endif
@@ -914,6 +915,7 @@ kdb_vftabl kdb_function_table = {
     .free_principal_e_data = ipadb_free_principal_e_data,
 #ifdef BUILD_IPA_S4U_X509
     .get_s4u_x509_principal = ipadb_get_s4u_x509_principal,
+    .check_policy_tgs = ipadb_wi_check_policy_tgs,
 #else
     .get_s4u_x509_principal = NULL,
 #endif
