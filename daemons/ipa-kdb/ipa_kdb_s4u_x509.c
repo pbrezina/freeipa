@@ -48,6 +48,7 @@
 #include <openssl/param_build.h>
 
 #include "ipa_kdb.h"
+#include "ipa_kdb_claims.h"
 #include "ipa_kdb_s4u_x509.h"
 
 ASN1_SEQUENCE(KERBEROS_SERVICE_ISSUER_BINDING) = {
@@ -2146,6 +2147,57 @@ oidc_s4u_verify_context(krb5_context kcontext,
     return 0;
 }
 
+static krb5_error_code
+workload_identity_set_claims(krb5_context kcontext, krb5_db_entry *entry,
+                            const struct ipadb_workload_identity_context *context)
+{
+    struct ipadb_e_data *ied = NULL;
+    struct CLAIMS_SET *claims = NULL;
+    char *principal = NULL;
+    krb5_error_code ret;
+
+    ret = ipadb_get_edata(entry, &ied);
+    if (ret)
+        return ret;
+    if (ied->user == NULL || ied->user[0] == '\0')
+        return KRB5KDC_ERR_POLICY;
+    ret = krb5_unparse_name(kcontext, entry->princ, &principal);
+    if (ret)
+        return ret;
+    claims = ipadb_claims_new();
+    if (claims == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+
+    ret = ipadb_claims_add_uint64(claims, CLAIMS_SOURCE_TYPE_AD,
+                                  IPA_WI_CLAIM_VERSION, IPA_WI_CLAIMS_VERSION);
+    if (ret)
+        goto done;
+    ret = ipadb_claims_add_string(claims, CLAIMS_SOURCE_TYPE_AD,
+                                  IPA_WI_CLAIM_OBO_PRINCIPAL, principal);
+    if (ret)
+        goto done;
+    ret = ipadb_claims_add_string(claims, CLAIMS_SOURCE_TYPE_AD,
+                                  IPA_WI_CLAIM_OBO_USERNAME, ied->user);
+    if (ret)
+        goto done;
+    ret = ipadb_claims_add_string(claims, CLAIMS_SOURCE_TYPE_CERTIFICATE,
+                                  IPA_WI_CLAIM_SERVICE_REQUEST_ID,
+                                  context->service_request_id);
+    if (ret)
+        goto done;
+
+    talloc_free(ied->wi_claims);
+    ied->wi_claims = claims;
+    claims = NULL;
+
+done:
+    krb5_free_unparsed_name(kcontext, principal);
+    talloc_free(claims);
+    return ret;
+}
+
 /* Issue a workload identity without asserting authentication details. */
 static krb5_error_code
 workload_identity_s4u_verify_context(
@@ -2184,7 +2236,9 @@ workload_identity_s4u_verify_context(
         goto done;
     }
 
-    ret = ipadb_make_workload_identity_principal(kcontext, user_entry);
+    ret = workload_identity_set_claims(kcontext, user_entry, context);
+    if (ret == 0)
+        ret = ipadb_make_workload_identity_principal(kcontext, user_entry);
     if (ret) {
         ipadb_free_principal(kcontext, user_entry);
         goto done;
@@ -2705,6 +2759,21 @@ ipadb_get_s4u_x509_principal_impl(krb5_context kcontext,
 
     /* Resolve user principal and populate e_data via service handler */
     ret = h->verify_context(kcontext, h, cert, princ, flags, svc_ctx, entry_out);
+    if (ret == 0 && h->encrypted_context) {
+        struct ipadb_e_data *ied = NULL;
+
+        ret = ipadb_get_edata(*entry_out, &ied);
+        if (ret == 0) {
+            ret = ipadb_claims_add_string(
+                ied->wi_claims, CLAIMS_SOURCE_TYPE_AD,
+                IPA_WI_CLAIM_SERVICE_PRINCIPAL, principal_str);
+        }
+        if (ret) {
+            ipadb_free_principal(kcontext, *entry_out);
+            *entry_out = NULL;
+            goto done;
+        }
+    }
     if (ret == 0) {
         /*
          * For the generic handler, set s4u->service_type and s4u->auth_methods

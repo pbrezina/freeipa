@@ -409,12 +409,31 @@ policy is outside this design.
 
 ### Ticket context
 
-Workload identity context will use custom Kerberos authorization data inside an
-`AD-IF-RELEVANT` container.
+Workload identity context uses `PAC_CLIENT_CLAIMS_INFO` (PAC buffer 13),
+containing standard, uncompressed `CLAIMS_SET_METADATA` and `CLAIMS_SET`
+serialization. PAC signatures protect the claims and ticket encryption provides
+confidentiality; no additional CAMMAC is needed.
 
-**TODO:** define the format, integrity requirements, consumer behavior, and how
-the context is preserved across delegation and newly acquired tickets. This
-document does not specify that mechanism yet.
+The IPA profile defines five mandatory, single-valued claims:
+
+| Identifier | Type | Meaning |
+| --- | --- | --- |
+| `ipa://claim_version` | UINT64 | IPA claims profile version, currently 1 |
+| `ipa://obo_principal` | STRING | Original user's resolved Kerberos principal |
+| `ipa://obo_username` | STRING | Original user's IPA login |
+| `ipa://service_principal` | STRING | Verified originating attestation issuer |
+| `ipa://service_request_id` | STRING | Service-supplied originating request ID |
+
+The first four are directory/constructed claims (`CLAIMS_SOURCE_TYPE_AD`);
+the request ID is certificate-sourced (`CLAIMS_SOURCE_TYPE_CERTIFICATE`).
+The KDC captures the user identity before replacing its principal with the
+BOT name. User and service identities are not arbitrary metadata inputs.
+The request ID describes the acquisition, not every use of a reusable ticket.
+
+The `ipa://` prefix is an IPA-defined identifier convention, not a registered
+URI scheme or Microsoft claim namespace. The profile version is independent
+of the certificate context version. Consumer support and preservation through
+delegation and fresh S4U2Self acquisition are separate integration work.
 
 The OAuth2 bearer token is used for validation at issuance. It must not be
 included in downstream workload identity context or audit logs.

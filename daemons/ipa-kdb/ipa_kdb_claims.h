@@ -10,6 +10,13 @@
 #include <ndr.h>
 #include <gen_ndr/claims.h>
 
+#define IPA_WI_CLAIM_VERSION "ipa://claim_version"
+#define IPA_WI_CLAIM_OBO_PRINCIPAL "ipa://obo_principal"
+#define IPA_WI_CLAIM_OBO_USERNAME "ipa://obo_username"
+#define IPA_WI_CLAIM_SERVICE_PRINCIPAL "ipa://service_principal"
+#define IPA_WI_CLAIM_SERVICE_REQUEST_ID "ipa://service_request_id"
+#define IPA_WI_CLAIMS_VERSION UINT64_C(1)
+
 /*
  * Samba exports these public NDR routines from libndr-krb5pac, but does not
  * install gen_ndr/ndr_claims.h. Keep their declarations here.

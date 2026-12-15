@@ -21,6 +21,7 @@
 */
 
 #include "ipa_kdb_s4u_x509_tests.h"
+#include "ipa_kdb_claims.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -336,6 +337,36 @@ mutate_workload_context(X509 *cert, enum workload_context_mutation mutation)
     ENCRYPTED_WORKLOAD_CONTEXT_free(envelope);
 }
 
+static void assert_wi_claim(struct CLAIMS_SET *claims, const char *id,
+                           enum CLAIMS_SOURCE_TYPE source, const char *value)
+{
+    assert_non_null(claims);
+    for (uint32_t i = 0; i < claims->claims_array_count; i++) {
+        struct CLAIMS_ARRAY *array = &claims->claims_arrays[i];
+
+        for (uint32_t j = 0; j < array->claims_count; j++) {
+            struct CLAIM_ENTRY *entry = &array->claim_entries[j];
+
+            if (strcmp(entry->id, id) != 0)
+                continue;
+            assert_int_equal(array->claims_source_type, source);
+            if (value == NULL) {
+                assert_int_equal(entry->type, CLAIM_TYPE_UINT64);
+                assert_int_equal(entry->values.claim_uint64.value_count, 1);
+                assert_int_equal(entry->values.claim_uint64.values[0],
+                                 IPA_WI_CLAIMS_VERSION);
+            } else {
+                assert_int_equal(entry->type, CLAIM_TYPE_STRING);
+                assert_int_equal(entry->values.claim_string.value_count, 1);
+                assert_string_equal(entry->values.claim_string.values[0],
+                                    value);
+            }
+            return;
+        }
+    }
+    fail_msg("Missing claim %s", id);
+}
+
 static void run_workload_identity_pipeline(
     const char *service, int fips_mode, enum workload_context_mutation mutation)
 {
@@ -353,6 +384,8 @@ static void run_workload_identity_pipeline(
     int cert_der_len = 0;
     int spki_len;
     krb5_db_entry *entry_out = NULL;
+    char *original_principal = NULL;
+    char *service_principal = NULL;
 
     memset(ikm, 0xAA, sizeof(ikm));
 
@@ -454,6 +487,7 @@ static void run_workload_identity_pipeline(
         .magic = IPA_E_DATA_MAGIC,
         .s4u = &user_s4u,
         .ipa_user = true,
+        .user = "testuser",
         .entry_dn = "uid=testuser,cn=users,cn=accounts,dc=example,dc=com",
     };
 
@@ -468,7 +502,11 @@ static void run_workload_identity_pipeline(
                              user, (char *)NULL), 0);
     assert_int_equal(
         krb5_build_principal(kctx, &hint_princ, (unsigned int)strlen(realm),
-                             realm, (char *)NULL), 0);
+                              realm, (char *)NULL), 0);
+    assert_int_equal(krb5_unparse_name(kctx, user_entry.princ,
+                                      &original_principal), 0);
+    assert_true(asprintf(&service_principal, "%s/%s@%s",
+                         service, hostname, realm) >= 0);
 
     will_return(ipadb_get_context, &g_fake_ctx);
     will_return(ipadb_get_principal, &service_entry);
@@ -508,11 +546,27 @@ static void run_workload_identity_pipeline(
     assert_null(user_s4u.auth_methods);
     assert_null(user_s4u.ssh_key_fingerprint);
     assert_null(user_s4u.ssh_client_address);
+    assert_int_equal(user_ied.wi_claims->claims_array_count, 2);
+    assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_VERSION,
+                    CLAIMS_SOURCE_TYPE_AD, NULL);
+    assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_OBO_PRINCIPAL,
+                    CLAIMS_SOURCE_TYPE_AD, original_principal);
+    assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_OBO_USERNAME,
+                    CLAIMS_SOURCE_TYPE_AD, "testuser");
+    assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_SERVICE_PRINCIPAL,
+                    CLAIMS_SOURCE_TYPE_AD, service_principal);
+    assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_SERVICE_REQUEST_ID,
+                    CLAIMS_SOURCE_TYPE_CERTIFICATE, "req-1");
+    assert_int_equal(user_ied.wi_claims->claims_arrays[0].claims_count, 4);
+    assert_int_equal(user_ied.wi_claims->claims_arrays[1].claims_count, 1);
 
     /* A fresh SSH attestation must retain this exact issued principal. */
     s4u_x509_test_ssh_reuse(entry_out->princ, fips_mode);
 
 cleanup:
+    talloc_free(user_ied.wi_claims);
+    krb5_free_unparsed_name(kctx, original_principal);
+    free(service_principal);
     OPENSSL_free(service_spki_der);
     free(cert_der);
     EVP_PKEY_free(service_key);
