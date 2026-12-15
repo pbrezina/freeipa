@@ -2460,6 +2460,8 @@ krb5_error_code ipadb_common_verify_pac(krb5_context context,
             continue;
         }
 
+        /* Preserve opaque buffers, including PAC_CLIENT_CLAIMS_INFO, exactly.
+         * Reconstructing claims here would lose their originating context. */
         kerr = krb5_pac_get_buffer(context, old_pac, types[i], &data);
         if (kerr == 0) {
             kerr = krb5_pac_add_buffer(context, new_pac, types[i], &data);

@@ -442,8 +442,11 @@ the existing UTF-8, uniqueness and plaintext-size checks remain in force.
 
 The `ipa://` prefix is an IPA-defined identifier convention, not a registered
 URI scheme or Microsoft claim namespace. The profile version is independent
-of the certificate context version. Consumer support and preservation through
-delegation and fresh S4U2Self acquisition are separate integration work.
+of the certificate context version. S4U2Proxy preserves the entire verified
+client-claims buffer byte-for-byte during PAC rebuilding, including across
+multiple delegation hops. It does not replace the original service or request
+with the delegating service's identity. SSSD consumer support and context
+recovery for fresh S4U2Self acquisition remain separate integration work.
 
 The OAuth2 bearer token is used for validation at issuance. It must not be
 included in downstream workload identity context or audit logs.

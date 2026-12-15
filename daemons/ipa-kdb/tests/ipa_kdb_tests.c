@@ -36,6 +36,9 @@
 #include "ipa_kdb.h"
 #include "ipa_kdb_mspac_private.h"
 #include "ipa_kdb_mspac_trusts.h"
+#ifdef BUILD_IPA_S4U_X509
+#include "ipa_kdb_claims.h"
+#endif
 
 #define NFS_PRINC_STRING "nfs/fully.qualified.host.name@REALM.NAME"
 #define NON_NFS_PRINC_STRING "abcdef/fully.qualified.host.name@REALM.NAME"
@@ -1521,10 +1524,97 @@ static void test_wi_lookup_contexts(void **state)
 }
 #endif
 
+#ifdef BUILD_IPA_S4U_X509
+static void test_wi_pac_delegation(void **state)
+{
+    struct test_ctx *test_ctx = *state;
+    krb5_context context = test_ctx->krb5_ctx;
+    struct ipadb_context *ipactx = ipadb_get_context(context);
+    struct CLAIMS_SET *claims = ipadb_claims_new();
+    struct PAC_LOGON_INFO logon = { 0 };
+    union PAC_INFO logon_union = { .logon_info.info = &logon };
+    char *authz_data[] = { "MS-PAC", NULL };
+    struct ipadb_e_data client_ied = {
+        .magic = IPA_E_DATA_MAGIC,
+        .ipa_user = true,
+        .user = "alice",
+    };
+    struct ipadb_e_data server_ied = {
+        .magic = IPA_E_DATA_MAGIC,
+        .authz_data = authz_data,
+    };
+    krb5_db_entry client = { .e_data = (krb5_octet *)&client_ied };
+    krb5_db_entry server = { .e_data = (krb5_octet *)&server_ied };
+    krb5_pac old_pac = NULL, new_pac = NULL;
+    krb5_data original = { 0 }, copied = { 0 }, data;
+    DATA_BLOB blob = { 0 };
+
+    assert_non_null(claims);
+    assert_int_equal(krb5_parse_name(
+        context, "BOT-123456-0123456789abcdef@EXAMPLE.COM", &client.princ), 0);
+    assert_int_equal(krb5_parse_name(
+        context, "host/server.example.com@EXAMPLE.COM", &server.princ), 0);
+    assert_int_equal(krb5_pac_init(context, &old_pac), 0);
+    logon.info3.base.domain_sid = &ipactx->mspac->domsid;
+    assert_int_equal(ndr_push_union_blob(
+        &blob, claims, &logon_union, PAC_TYPE_LOGON_INFO,
+        (ndr_push_flags_fn_t)ndr_push_PAC_INFO), NDR_ERR_SUCCESS);
+    data = (krb5_data) {
+        .magic = KV5M_DATA, .data = (char *)blob.data, .length = blob.length,
+    };
+    assert_int_equal(krb5_pac_add_buffer(
+        context, old_pac, KRB5_PAC_LOGON_INFO, &data), 0);
+    assert_int_equal(ipadb_claims_add_uint64(
+        claims, CLAIMS_SOURCE_TYPE_AD, IPA_WI_CLAIM_VERSION, 1), 0);
+    assert_int_equal(ipadb_claims_add_string(
+        claims, CLAIMS_SOURCE_TYPE_AD, IPA_WI_CLAIM_OBO_PRINCIPAL,
+        "alice@EXAMPLE.COM"), 0);
+    assert_int_equal(ipadb_claims_add_string(
+        claims, CLAIMS_SOURCE_TYPE_AD, IPA_WI_CLAIM_OBO_USERNAME, "alice"), 0);
+    assert_int_equal(ipadb_claims_add_string(
+        claims, CLAIMS_SOURCE_TYPE_AD, IPA_WI_CLAIM_SERVICE_PRINCIPAL,
+        "mcp/origin.example.com@EXAMPLE.COM"), 0);
+    assert_int_equal(ipadb_claims_add_string(
+        claims, CLAIMS_SOURCE_TYPE_CERTIFICATE, IPA_WI_CLAIM_SERVICE_REQUEST_ID,
+        "origin-request"), 0);
+    assert_int_equal(ipadb_claims_add_string(
+        claims, CLAIMS_SOURCE_TYPE_CERTIFICATE, "ipa://service_data/agent",
+        "assistant"), 0);
+    assert_int_equal(ipadb_claims_add_pac(context, old_pac, claims), 0);
+    assert_int_equal(krb5_pac_get_buffer(
+        context, old_pac, PAC_TYPE_CLIENT_CLAIMS_INFO, &original), 0);
+
+    /* The KDC verifies signatures before invoking issue_pac(). Exercise the
+     * production S4U2Proxy rebuilding path across two delegation hops. */
+    for (size_t i = 0; i < 2; i++) {
+        assert_int_equal(krb5_pac_init(context, &new_pac), 0);
+        assert_int_equal(ipadb_v9_issue_pac(
+            context, KRB5_KDB_FLAG_CONSTRAINED_DELEGATION,
+            &client, NULL, &server, NULL, 0, old_pac, new_pac, NULL), 0);
+        assert_int_equal(krb5_pac_get_buffer(
+            context, new_pac, PAC_TYPE_CLIENT_CLAIMS_INFO, &copied), 0);
+        assert_int_equal(copied.length, original.length);
+        assert_memory_equal(copied.data, original.data, original.length);
+        krb5_free_data_contents(context, &copied);
+        krb5_pac_free(context, old_pac);
+        old_pac = new_pac;
+        new_pac = NULL;
+    }
+
+    krb5_free_data_contents(context, &original);
+    krb5_pac_free(context, old_pac);
+    krb5_free_principal(context, client.princ);
+    krb5_free_principal(context, server.princ);
+    talloc_free(claims);
+}
+#endif
+
 int main(int argc, const char *argv[])
 {
     const struct CMUnitTest tests[] = {
 #ifdef BUILD_IPA_S4U_X509
+        cmocka_unit_test_setup_teardown(test_wi_pac_delegation,
+                                        setup, teardown),
         cmocka_unit_test_setup_teardown(test_wi_lookup_contexts,
                                         setup, teardown),
 #endif

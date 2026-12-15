@@ -179,7 +179,9 @@ ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
     /* in krb5 1.20 no need to sign tickets anymore, KDC does it for us */
 
 #ifdef BUILD_IPA_S4U_X509
-    if (kerr == 0 && with_pac && client != NULL) {
+    /* Only initial issuance constructs claims. Delegation preserves the
+     * verified evidence PAC, including its original request and metadata. */
+    if (kerr == 0 && is_pac_creation && with_pac && client != NULL) {
         struct ipadb_e_data *ied = NULL;
 
         if (ipadb_get_edata(client, &ied) == 0 && ied->wi_claims != NULL)
