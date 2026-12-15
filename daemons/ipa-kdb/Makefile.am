@@ -61,7 +61,7 @@ endif
 
 if BUILD_IPA_S4U_X509
 ipadb_la_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_s4u_x509.h \
-	ipa_kdb_workload_identity.c
+	ipa_kdb_workload_identity.c ipa_kdb_claims.c ipa_kdb_claims.h
 endif
 
 ipadb_la_LDFLAGS = 		\
@@ -91,6 +91,8 @@ TESTS += ipa_kdb_s4u_x509_tests
 check_PROGRAMS += ipa_kdb_s4u_x509_tests
 TESTS += ipa_kdb_delegation_tests
 check_PROGRAMS += ipa_kdb_delegation_tests
+TESTS += ipa_kdb_claims_tests
+check_PROGRAMS += ipa_kdb_claims_tests
 endif
 endif
 
@@ -124,7 +126,8 @@ ipa_kdb_tests_SOURCES += ipa_kdb_kdcpolicy.c
 endif
 
 if BUILD_IPA_S4U_X509
-ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c
+ipa_kdb_tests_SOURCES += ipa_kdb_s4u_x509.c ipa_kdb_workload_identity.c \
+	ipa_kdb_claims.c
 endif
 
 ipa_kdb_tests_CFLAGS = $(CMOCKA_CFLAGS)
@@ -176,6 +179,10 @@ ipa_kdb_delegation_tests_SOURCES = tests/ipa_kdb_delegation_tests.c
 ipa_kdb_delegation_tests_CFLAGS = $(CMOCKA_CFLAGS) -ffunction-sections
 ipa_kdb_delegation_tests_LDFLAGS = -Wl,--gc-sections
 ipa_kdb_delegation_tests_LDADD = $(CMOCKA_LIBS) $(KRB5_LIBS) $(LDAP_LIBS)
+
+ipa_kdb_claims_tests_SOURCES = tests/ipa_kdb_claims_tests.c ipa_kdb_claims.c
+ipa_kdb_claims_tests_CFLAGS = $(CMOCKA_CFLAGS)
+ipa_kdb_claims_tests_LDADD = $(CMOCKA_LIBS) $(KRB5_LIBS) $(NDRPAC_LIBS)
 
 appdir = $(libexecdir)/ipa
 app_PROGRAMS = ipa-print-pac

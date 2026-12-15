@@ -21,6 +21,7 @@
  */
 
 #include "ipa_kdb.h"
+#include <talloc.h>
 #include "ipa_krb5.h"
 #include <stdlib.h>
 #include <unicase.h>
@@ -2358,6 +2359,7 @@ void ipadb_free_principal_e_data(krb5_context kcontext, krb5_octet *e_data)
 	free(ied->authz_data);
 	free(ied->pol);
 	free_sid(&ied->sid);
+	talloc_free(ied->wi_claims);
 	if (ied->s4u) {
 	    for (i = 0; i < ied->s4u->n_keys; i++)
 		krb5_free_data_contents(kcontext, &ied->s4u->keys[i]);
@@ -3838,4 +3840,3 @@ done:
     ldap_msgfree(res);
     return kerr;
 }
-

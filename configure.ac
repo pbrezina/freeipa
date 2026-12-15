@@ -325,7 +325,13 @@ AM_CONDITIONAL([BUILD_IPA_S4U_X509],
                [test x$have_openssl = xyes -a x$have_kdb_issue_pac = xyes])
 AM_COND_IF([BUILD_IPA_S4U_X509],
            [AC_DEFINE([BUILD_IPA_S4U_X509], [1],
-               [Build IPA KDB S4U X.509 attestation support])
+                [Build IPA KDB S4U X.509 attestation support])
+            AC_CHECK_LIB([ndr-krb5pac], [ndr_push_CLAIMS_SET_METADATA_NDR], [true],
+                [AC_MSG_ERROR([Samba PAC client claims support is required])],
+                [$NDRPAC_LIBS])
+            AC_CHECK_LIB([ndr-krb5pac], [ndr_pull_CLAIMS_SET_METADATA_NDR], [true],
+                [AC_MSG_ERROR([Samba PAC client claims support is required])],
+                [$NDRPAC_LIBS])
             AC_MSG_NOTICE([Build IPA KDB S4U X.509 attestation support])],
            [AC_MSG_NOTICE([Skipping IPA KDB S4U X.509 attestation \
 (requires OpenSSL and DAL v9 issue_pac)])])
@@ -794,4 +800,3 @@ AM_COND_IF([WITH_IPA_JOIN_XML], [
     echo "\
         ipa-join RPC mode:        JSON-RPC"
 ])
-

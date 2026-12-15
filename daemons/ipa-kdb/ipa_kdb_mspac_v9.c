@@ -30,6 +30,9 @@
 #include "gen_ndr/ndr_krb5pac.h"
 
 #include "ipa_kdb_mspac_private.h"
+#ifdef BUILD_IPA_S4U_X509
+#include "ipa_kdb_claims.h"
+#endif
 
 krb5_error_code
 ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
@@ -174,6 +177,15 @@ ipadb_v9_issue_pac(krb5_context context, unsigned int flags,
     }
 
     /* in krb5 1.20 no need to sign tickets anymore, KDC does it for us */
+
+#ifdef BUILD_IPA_S4U_X509
+    if (kerr == 0 && with_pac && client != NULL) {
+        struct ipadb_e_data *ied = NULL;
+
+        if (ipadb_get_edata(client, &ied) == 0 && ied->wi_claims != NULL)
+            kerr = ipadb_claims_add_pac(context, new_pac, ied->wi_claims);
+    }
+#endif
 
     /* Emit attestation auth indicators for same-realm S4U2Self requests
      * where a service provided a certificate via PA-FOR-X509-USER and

@@ -239,6 +239,8 @@ struct ipadb_s4u_data {
 };
 
 #define IPA_E_DATA_MAGIC 0x0eda7a
+struct CLAIMS_SET;
+
 struct ipadb_e_data {
     int magic;
     bool ipa_user;
@@ -258,6 +260,8 @@ struct ipadb_e_data {
     bool has_sid;
     struct dom_sid *sid;
     struct ipadb_s4u_data *s4u;
+    /* Request-local, token-free workload claims; owned talloc tree. */
+    struct CLAIMS_SET *wi_claims;
     /* Per-method S4U2Self limits (exact indicator match, beats prefix limits) */
     struct ipadb_s4u_ind_limit *s4u_ind_limits;
     int n_s4u_ind_limits;
