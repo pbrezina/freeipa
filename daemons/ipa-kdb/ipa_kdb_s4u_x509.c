@@ -143,6 +143,7 @@ workload_identity_context_cb(int operation, ASN1_VALUE **value,
 ASN1_SEQUENCE_cb(WORKLOAD_IDENTITY_CONTEXT, workload_identity_context_cb) = {
     ASN1_SIMPLE(WORKLOAD_IDENTITY_CONTEXT, version, ASN1_INTEGER),
     ASN1_SIMPLE(WORKLOAD_IDENTITY_CONTEXT, oauth2_token, ASN1_OCTET_STRING),
+    ASN1_SIMPLE(WORKLOAD_IDENTITY_CONTEXT, service_request_id, ASN1_UTF8STRING),
     ASN1_EXP_OPT(WORKLOAD_IDENTITY_CONTEXT, metadata, WORKLOAD_METADATA, 0),
 } ASN1_SEQUENCE_END_cb(WORKLOAD_IDENTITY_CONTEXT, WORKLOAD_IDENTITY_CONTEXT)
 
@@ -245,8 +246,9 @@ workload_identity_context_valid(const WORKLOAD_IDENTITY_CONTEXT *context)
     int token_len, encoded_len;
 
     if (!context || !context->version ||
-        !ASN1_INTEGER_get_uint64(&version, context->version) || version != 0 ||
+        !ASN1_INTEGER_get_uint64(&version, context->version) || version != 1 ||
         !workload_text_valid(context->oauth2_token, false) ||
+        !workload_text_valid(context->service_request_id, false) ||
         !workload_metadata_valid(context->metadata))
         return false;
     token = ASN1_STRING_get0_data(context->oauth2_token);
@@ -314,6 +316,7 @@ workload_identity_context_free(struct ipadb_workload_identity_context *context)
         return;
 
     workload_text_free(context->oauth2_token);
+    free(context->service_request_id);
     for (size_t i = 0; context->metadata && context->metadata[i]; i++) {
         struct ipadb_workload_metadata_entry *entry = context->metadata[i];
 
@@ -341,6 +344,10 @@ workload_identity_context_parse(
         return ENOMEM;
     context->oauth2_token = workload_text_copy(asn1_context->oauth2_token);
     if (!context->oauth2_token)
+        goto nomem;
+    context->service_request_id =
+        workload_text_copy(asn1_context->service_request_id);
+    if (!context->service_request_id)
         goto nomem;
 
     if (asn1_context->metadata)

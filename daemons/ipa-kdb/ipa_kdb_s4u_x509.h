@@ -83,6 +83,7 @@ DECLARE_ASN1_FUNCTIONS(ENCRYPTED_WORKLOAD_CONTEXT)
 typedef struct workload_identity_context_st {
     ASN1_INTEGER *version;
     ASN1_OCTET_STRING *oauth2_token;
+    ASN1_UTF8STRING *service_request_id;
     WORKLOAD_METADATA *metadata; /* [0] EXPLICIT OPTIONAL */
 } WORKLOAD_IDENTITY_CONTEXT;
 
@@ -104,6 +105,7 @@ struct ipadb_workload_metadata_entry {
  */
 struct ipadb_workload_identity_context {
     char *oauth2_token;
+    char *service_request_id;
     size_t metadata_count;
     struct ipadb_workload_metadata_entry **metadata;
 };

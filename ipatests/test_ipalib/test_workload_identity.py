@@ -49,6 +49,7 @@ SERVICE = "mcp/mcp.example.com@EXAMPLE.COM"
 USER = "alice@EXAMPLE.COM"
 WI_PRINCIPAL = "BOT-123456-abcd1234@EXAMPLE.COM"
 TOKEN = "opaque-token"
+REQUEST_ID = "req-1"
 
 
 @pytest.fixture
@@ -128,6 +129,7 @@ def test_identity_context(acquisition):
 
     identity = wi.IPAWorkloadIdentity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     )
 
     state.credentials.assert_not_called()
@@ -151,6 +153,7 @@ def test_construction_does_not_load_public_key(acquisition, tmp_path):
 
     identity = wi.IPAWorkloadIdentity(
         USER, tmp_path / "missing.crt", oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     )
 
     state.credentials.assert_not_called()
@@ -166,6 +169,7 @@ def test_context_is_single_use(acquisition):
     state = acquisition
     identity = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     )
 
     with identity:
@@ -195,6 +199,7 @@ def test_failed_entry_is_single_use(acquisition):
     state.workload.store.side_effect = RuntimeError("store failed")
     identity = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     )
 
     with pytest.raises(RuntimeError, match="store failed"):
@@ -230,6 +235,7 @@ def test_interrupted_entry(acquisition, written):
     state.workload.store.side_effect = store_and_interrupt
     identity = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     )
 
     with pytest.raises(KeyboardInterrupt) as raised:
@@ -272,6 +278,7 @@ def test_acquire_workload_identity(acquisition, service, fips_mode):
     manager = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, keytab_path="/service.keytab",
         oauth2_token=TOKEN, metadata={"agent": "a=b\nx"},
+        service_request_id=REQUEST_ID,
     )
 
     assert isinstance(manager, wi.IPAWorkloadIdentity)
@@ -293,6 +300,7 @@ def test_acquire_workload_identity(acquisition, service, fips_mode):
         state.builder.assert_called_once_with(
             USER, state.public_key, state.entry,
             oauth2_token=TOKEN, metadata={"agent": "a=b\nx"},
+            service_request_id=REQUEST_ID,
         )
         state.name.assert_called_once_with(
             b"attestation", name_type=wi.GSS_KRB5_NT_X509_CERT,
@@ -357,6 +365,7 @@ def test_public_key_sources(acquisition, tmp_path, source):
 
     with wi.acquire_kerberos_workload_identity(
         USER, public_key, oauth2_token=TOKEN, metadata={"agent": "test"},
+        service_request_id=REQUEST_ID,
     ):
         actual_key = state.builder.call_args.args[1]
         assert actual_key.public_numbers() == state.public_key.public_numbers()
@@ -390,9 +399,10 @@ def test_public_key_sources(acquisition, tmp_path, source):
         )
         payload, rest = decoder.decode(plaintext)
         assert not rest
-        assert int(payload[0]) == 0
+        assert int(payload[0]) == 1
         assert bytes(payload[1]) == TOKEN.encode()
-        assert [(str(pair[0]), str(pair[1])) for pair in payload[2]] == [
+        assert str(payload[2]) == REQUEST_ID
+        assert [(str(pair[0]), str(pair[1])) for pair in payload[3]] == [
             ("agent", "test"),
         ]
 
@@ -413,6 +423,7 @@ def test_attestation_rejects_invalid_issuer(acquisition, principal):
     with pytest.raises(ValueError, match="service/host@REALM"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Invalid attestation issuer was accepted")
 
@@ -429,6 +440,7 @@ def test_no_service_credentials(acquisition):
     with pytest.raises(RuntimeError, match="No service credentials"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Missing service credentials were accepted")
 
@@ -448,6 +460,7 @@ def test_public_key_file_failure(acquisition, tmp_path, exists):
     with pytest.raises(error):
         with wi.acquire_kerberos_workload_identity(
             USER, path, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Invalid public-key file was accepted")
 
@@ -479,6 +492,7 @@ def test_acquisition_failure(acquisition, stage):
     with pytest.raises(RuntimeError, match=f"{stage} failed"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Failed acquisition yielded an identity")
 
@@ -506,6 +520,7 @@ def test_credential_name_failure(acquisition, credential):
     with pytest.raises(RuntimeError, match="credential name failed"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Failed credential inquiry yielded an identity")
 
@@ -527,6 +542,7 @@ def test_body_failure(acquisition, error):
     with pytest.raises(type(error)) as raised:
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             raise error
 
@@ -545,6 +561,7 @@ def test_previously_unset_cache(acquisition, monkeypatch):
 
     with wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
     ):
         assert "KRB5CCNAME" in os.environ
 
@@ -557,6 +574,7 @@ def test_unique_caches(acquisition):
     for _ in range(2):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pass
 
@@ -575,6 +593,7 @@ def test_cache_resolution_failure(acquisition, monkeypatch):
     with pytest.raises(RuntimeError, match="resolve failed"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pytest.fail("Failed cache resolution yielded an identity")
 
@@ -597,6 +616,7 @@ def test_cache_destruction_failure(acquisition, monkeypatch):
     with pytest.raises(RuntimeError, match="destroy failed"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pass
 
@@ -618,6 +638,7 @@ def test_credential_release_failure(acquisition):
     with pytest.raises(RuntimeError, match="release failed"):
         with wi.acquire_kerberos_workload_identity(
             USER, state.public_key, oauth2_token=TOKEN,
+            service_request_id=REQUEST_ID,
         ):
             pass
 
@@ -644,7 +665,7 @@ def test_unwritten_cache(acquisition):
 ])
 def test_token_required(acquisition, factory):
     with pytest.raises(TypeError, match="oauth2_token"):
-        factory(USER, acquisition.public_key)
+        factory(USER, acquisition.public_key, service_request_id=REQUEST_ID)
     acquisition.credentials.assert_not_called()
 
 
@@ -652,7 +673,41 @@ def test_builder_token_required(acquisition):
     with pytest.raises(TypeError, match="oauth2_token"):
         build_workload_identity_attestation_cert(
             USER, acquisition.public_key, acquisition.entry,
+            service_request_id=REQUEST_ID,
         )
+    assert_clean(acquisition)
+
+
+@pytest.mark.parametrize("factory", [
+    wi.acquire_kerberos_workload_identity, wi.IPAWorkloadIdentity,
+])
+def test_service_request_id_required(acquisition, factory):
+    with pytest.raises(TypeError, match="service_request_id"):
+        factory(USER, acquisition.public_key, oauth2_token=TOKEN)
+    acquisition.credentials.assert_not_called()
+
+
+def test_builder_service_request_id_required(acquisition):
+    with pytest.raises(TypeError, match="service_request_id"):
+        build_workload_identity_attestation_cert(
+            USER, acquisition.public_key, acquisition.entry, oauth2_token=TOKEN,
+        )
+    assert_clean(acquisition)
+
+
+@pytest.mark.parametrize("request_id,error", [
+    (None, TypeError), (b"request", TypeError), (1, TypeError),
+    ("", ValueError), ("request\0id", ValueError), ("\ud800", ValueError),
+    ("x" * 16384, ValueError),
+])
+def test_invalid_service_request_id(acquisition, request_id, error):
+    with pytest.raises(error):
+        wi.acquire_kerberos_workload_identity(
+            USER, acquisition.public_key, oauth2_token=TOKEN,
+            service_request_id=request_id,
+        )
+    acquisition.credentials.assert_not_called()
+    acquisition.builder.assert_not_called()
     assert_clean(acquisition)
 
 
@@ -673,6 +728,7 @@ def test_invalid_context_before_acquisition(
     with pytest.raises(error):
         wi.acquire_kerberos_workload_identity(
             USER, acquisition.public_key, oauth2_token=token, metadata=metadata,
+            service_request_id=REQUEST_ID,
         )
     acquisition.credentials.assert_not_called()
     acquisition.keytab.assert_not_called()
@@ -685,6 +741,7 @@ def test_metadata_snapshot_and_reference_cleanup(acquisition):
     metadata = {"agent": "original"}
     identity = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN, metadata=metadata,
+        service_request_id=REQUEST_ID,
     )
     metadata["agent"] = "changed"
     metadata["new"] = "not included"
@@ -699,6 +756,7 @@ def test_metadata_snapshot_and_reference_cleanup(acquisition):
         state.builder.assert_called_once_with(
             USER, state.public_key, state.entry,
             oauth2_token=TOKEN, metadata={"agent": "original"},
+            service_request_id=REQUEST_ID,
         )
     assert identity._oauth2_token is None
     assert identity._metadata is None
@@ -717,6 +775,7 @@ def test_sensitive_references_on_failure(acquisition, stage):
     target.side_effect = RuntimeError("injected failure")
     identity = wi.acquire_kerberos_workload_identity(
         USER, state.public_key, oauth2_token=TOKEN,
+        service_request_id=REQUEST_ID,
         metadata={"agent": "secret"},
     )
     with pytest.raises(RuntimeError, match="injected failure"):

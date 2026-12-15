@@ -680,6 +680,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                         {self.ipa_test_user!r} + '@' + {realm!r},
                         {self.attest_pubkey_path!r}, keytab_path={keytab!r},
                         oauth2_token='synthetic-integration-token',
+                        service_request_id='workload-integration-test',
                         metadata={{'agent': 'workload-integration-test'}},
                     ) as identity:
                         wi_princ = identity.principal
@@ -712,6 +713,7 @@ class TestTrustS4UX509Oidc(BaseTestTrust):
                             {self.attest_pubkey_path!r},
                             keytab_path={keytab!r},
                             oauth2_token='synthetic-integration-token',
+                            service_request_id='workload-denied-user',
                         ):
                             denied_context = gssapi.SecurityContext(
                                 name=host_name, usage='initiate',

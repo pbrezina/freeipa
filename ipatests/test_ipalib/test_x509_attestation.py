@@ -36,18 +36,19 @@ SUBJECT_NAME = x509.ObjectIdentifier("2.5.4.41")
 ISSUER_REALM = "IPA.TEST"
 ISSUER_HOST = "host.ipa.test"
 USER_REALM = "AD.TEST"
+REQUEST_ID = "req-1"
 
 WORKLOAD_ENVELOPE_NO_SAN = (
-    "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
-    "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
-    "354464461fad529cee7157a8208c35f11831f35fb37cea58b5e74febd4417f247e994"
-    "ed02a"
+    "306e020100301e060960864801650304012e3011040c000102030405060708090a0b"
+    "0201100449740ce498d126d15c01f60eb0bf85d897c126fb2f2bb1621c66e5817dd8"
+    "4b1a1e461fad089b8a7d6ba44db432961075835fb6387381420106535776c7683daa"
+    "795496d3cb615374ee64"
 )
 WORKLOAD_ENVELOPE_SAN = (
-    "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
-    "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
-    "354464461fad529cee7157a8208c35f11831f35fb3fabb438add4976fde2584be30180"
-    "d8a5"
+    "306e020100301e060960864801650304012e3011040c000102030405060708090a0b"
+    "0201100449740ce498d126d15c01f60eb0bf85d897c126fb2f2bb1621c66e5817dd8"
+    "4b1a1e461fad089b8a7d6ba44db432961075835fb638738142010653d127dc5707ace"
+    "47d35f4a4fccbbae6eb"
 )
 
 
@@ -139,20 +140,28 @@ def test_workload_metadata_invalid(metadata, error):
 
 
 @pytest.mark.parametrize("token,metadata,expected", [
-    ("opaque-token", None, "3011020100040c6f70617175652d746f6b656e"),
+    ("opaque-token", None,
+     "3018020101040c6f70617175652d746f6b656e0c057265712d31"),
     ("opaque-token", {"agent": "a=b\nx", "empty": ""},
-     "3030020100040c6f70617175652d746f6b656ea01d301b"
-     "300e0c056167656e740c05613d620a7830090c05656d7074790c00"),
+     "3037020101040c6f70617175652d746f6b656e0c057265712d31"
+     "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00"),
     ("opaque-🔒", {"clé": "héllo 🌍", "empty": ""},
-     "3034020100040b6f70617175652df09f9492a022302030130c04636cc3a9"
-     "0c0b68c3a96c6c6f20f09f8c8d30090c05656d7074790c00"),
+     "303b020101040b6f70617175652df09f94920c057265712d31"
+     "a022302030130c04636cc3a90c0b68c3a96c6c6f20f09f8c8d"
+     "30090c05656d7074790c00"),
 ])
 def test_workload_context_codec(token, metadata, expected):
     # Shared with test_workload_context_codec in the KDB suite.
-    encoded = encode_workload_identity_context(token, metadata)
+    encoded = encode_workload_identity_context(
+        token, metadata, service_request_id=REQUEST_ID,
+    )
     assert encoded.hex() == expected
-    assert encode_workload_identity_context("opaque-token", {}) == (
-        encode_workload_identity_context("opaque-token", None)
+    assert encode_workload_identity_context(
+        "opaque-token", {}, service_request_id=REQUEST_ID,
+    ) == (
+        encode_workload_identity_context(
+            "opaque-token", None, service_request_id=REQUEST_ID,
+        )
     )
 
 
@@ -165,7 +174,7 @@ def test_workload_context_codec(token, metadata, expected):
 ])
 def test_workload_context_invalid_token(token, error):
     with pytest.raises(error):
-        encode_workload_identity_context(token)
+        encode_workload_identity_context(token, service_request_id=REQUEST_ID)
 
 
 def encrypted_context(cert):
@@ -214,11 +223,13 @@ def test_workload_encrypted_context(
     der = build_workload_identity_attestation_cert(
         f"alice@{USER_REALM}", host_pubkey, entry,
         oauth2_token="opaque-token", metadata=metadata,
+        service_request_id=REQUEST_ID,
     )
     cert = x509.load_der_x509_certificate(der)
     algorithm, nonce, encrypted = encrypted_context(cert)
     plaintext = encode_workload_identity_context(
         "opaque-token", metadata,
+        service_request_id=REQUEST_ID,
     )
     assert len(encrypted) == len(plaintext) + 16
     key = derive_encryption_key(entry.key, entry.principal, enctype, 1)
@@ -239,6 +250,7 @@ def test_workload_encrypted_context(
         build_workload_identity_attestation_cert(
             f"alice@{USER_REALM}", host_pubkey, entry,
             oauth2_token="opaque-token",
+            service_request_id=REQUEST_ID,
         ),
     )
     assert encrypted_context(other)[1] != nonce
@@ -333,6 +345,7 @@ def test_workload_envelope_vector(with_san):
     )
     plaintext = encode_workload_identity_context(
         "opaque-token", {"agent": "a=b\nx", "empty": ""},
+        service_request_id=REQUEST_ID,
     )
     encrypted = encrypt_workload_context(key, plaintext, nonce, aad)
     expected = WORKLOAD_ENVELOPE_SAN if with_san else WORKLOAD_ENVELOPE_NO_SAN
@@ -343,28 +356,35 @@ def test_workload_envelope_vector(with_san):
 
 @pytest.mark.parametrize("multibyte", [False, True])
 def test_workload_context_token_size_boundary(multibyte):
-    # Four-byte SEQUENCE header, three-byte version, four-byte token header.
-    token_len = WORKLOAD_CONTEXT_MAX_PLAINTEXT - 11
-    token = ("é" * (token_len // 2) + "x") if multibyte else "x" * token_len
-    assert len(encode_workload_identity_context(token)) == (
+    # SEQUENCE, version, token header, and the seven-byte request ID field.
+    token_len = WORKLOAD_CONTEXT_MAX_PLAINTEXT - 18
+    token = "é" * (token_len // 2) if multibyte else "x" * token_len
+    assert len(encode_workload_identity_context(
+        token, service_request_id=REQUEST_ID,
+    )) == (
         WORKLOAD_CONTEXT_MAX_PLAINTEXT
     )
     with pytest.raises(ValueError, match="plaintext limit"):
-        encode_workload_identity_context(token + "x")
+        encode_workload_identity_context(
+            token + "x", service_request_id=REQUEST_ID,
+        )
 
 
 def test_workload_context_metadata_size_boundary():
     # At these lengths, all nested DER lengths use the same long form.
     overhead = len(encode_workload_identity_context(
         "token", {"key": "v" * 256},
+        service_request_id=REQUEST_ID,
     )) - 256
     value_len = WORKLOAD_CONTEXT_MAX_PLAINTEXT - overhead
     assert len(encode_workload_identity_context(
         "token", {"key": "v" * value_len},
+        service_request_id=REQUEST_ID,
     )) == WORKLOAD_CONTEXT_MAX_PLAINTEXT
     with pytest.raises(ValueError, match="plaintext limit"):
         encode_workload_identity_context(
             "token", {"key": "v" * (value_len + 1)},
+            service_request_id=REQUEST_ID,
         )
 
 
@@ -375,7 +395,9 @@ def test_workload_context_metadata_size_boundary():
 ])
 def test_workload_input_errors_do_not_expose_contents(token, metadata):
     with pytest.raises(ValueError) as raised:
-        encode_workload_identity_context(token, metadata)
+        encode_workload_identity_context(
+            token, metadata, service_request_id=REQUEST_ID,
+        )
     assert "private-token" not in str(raised.value)
     assert "private-metadata" not in str(raised.value)
     assert raised.value.__suppress_context__ or raised.value.__context__ is None

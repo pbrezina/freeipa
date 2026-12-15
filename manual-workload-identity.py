@@ -310,6 +310,7 @@ def workload_exchange(state, directory, temporary, user, uid):
         with acquire_kerberos_workload_identity(
             user, directory / "service.pub", keytab_path=keytab,
             oauth2_token="synthetic-manual-test-token",
+            service_request_id="manual-workload-identity",
             metadata={"agent": "manual-workload-identity"},
         ) as identity:
             wi_princ = identity.principal

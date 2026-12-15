@@ -92,6 +92,7 @@ with acquire_kerberos_workload_identity(
     service_pubkey="/certs/mcp.crt",
     keytab_path="/certs/mcp.keytab",
     oauth2_token=token,
+    service_request_id="request-123",
     metadata={"agent": "assistant", "session_id": "123"},
 ) as identity:
     ssh.connect(
@@ -109,6 +110,7 @@ def acquire_kerberos_workload_identity(
     service_pubkey,
     *,
     oauth2_token: str,
+    service_request_id: str,
     metadata: Mapping[str, str] | None = None,
     keytab_path: str | None = None,
 ) -> IPAWorkloadIdentity:
@@ -122,6 +124,9 @@ def acquire_kerberos_workload_identity(
   public-key or certificate file.
 - `oauth2_token` is a required, non-empty raw OAuth2 user or OBO token string,
   not an HTTP `Bearer ` header. Its contents are carried without modification.
+- `service_request_id` is a required non-empty string identifying the
+  originating service request. It is authenticated and encrypted alongside
+  the token, independently of customer metadata.
 - `metadata` is an optional string-to-string mapping. Keys are non-empty and
   case-sensitive; values may be empty. Keys and values preserve their exact
   Unicode spelling, without normalization. NUL characters and invalid UTF-8
@@ -273,8 +278,9 @@ WorkloadMetadataEntry ::= SEQUENCE {
 WorkloadMetadata ::= SEQUENCE OF WorkloadMetadataEntry
 
 WorkloadIdentityContext ::= SEQUENCE {
-    version              INTEGER (0),
+    version              INTEGER (1),
     oauth2Token          OCTET STRING,
+    serviceRequestId     UTF8String,
     metadata             [0] EXPLICIT WorkloadMetadata OPTIONAL
 }
 ```
@@ -283,6 +289,8 @@ The plaintext version is independent of the envelope version. The token is
 encoded as UTF-8 bytes and treated as opaque text, without requiring JWT
 format. It must be non-empty and NUL-free; HTTP `Bearer ` prefixes are
 rejected case-insensitively. Metadata uses the input rules described above.
+The request identifier is non-empty, NUL-free UTF-8 text. Plaintext version 1
+requires it; version 0 attestations without a request identifier are rejected.
 The Python encoder sorts metadata entries by UTF-8 key bytes for deterministic
 output and omits empty metadata. The KDB accepts entries in any order, but
 rejects duplicate keys. Metadata is a standalone ASN.1 type, independent of
@@ -290,7 +298,8 @@ the token-bearing context.
 
 The entire encoded plaintext, including DER overhead, is limited to 16 KiB.
 No fields are truncated. The KDB rejects empty legacy plaintext, missing or
-empty tokens, unsupported plaintext versions, invalid UTF-8, NUL characters,
+empty tokens or request identifiers, unsupported plaintext versions,
+invalid UTF-8, NUL characters,
 empty metadata keys, duplicate keys, and non-DER or trailing data. Parsing
 occurs only after GCM authentication succeeds.
 
@@ -308,9 +317,8 @@ checks remain necessary.
 Updated producers and KDB plugins must be deployed together: the new KDB
 rejects legacy workload attestations without the extension. Older KDB plugins
 do not enforce its meaning and must not be used for exchanges that rely on it.
-The structured plaintext also requires coordinated producer/consumer updates:
-the new KDB rejects the earlier empty payload, while the earlier KDB rejects
-non-empty payloads.
+The version-1 plaintext also requires coordinated producer/consumer updates:
+neither side accepts the other's earlier plaintext format.
 
 ### Trust model and OAuth2 validation
 

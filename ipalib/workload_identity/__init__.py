@@ -114,6 +114,7 @@ class IPAWorkloadIdentity:
     service_pubkey:  Cryptography public-key object or a path to a PEM
                      public-key or certificate file.
     oauth2_token:    Required raw OAuth2 user or OBO token.
+    service_request_id: Required originating service request identifier.
     metadata:        Optional string-to-string mapping, copied at construction.
     keytab_path:     Service keytab used for attestation signing; None uses
                      the default keytab. The service TGT must already exist.
@@ -129,6 +130,7 @@ class IPAWorkloadIdentity:
         service_pubkey,
         *,
         oauth2_token: str,
+        service_request_id: str,
         metadata: Mapping[str, str] | None = None,
         keytab_path: str | None = None,
     ):
@@ -137,12 +139,15 @@ class IPAWorkloadIdentity:
                 raise TypeError("Workload metadata must be a mapping")
             metadata = dict(metadata)
         # Check the complete encoded size before acquiring any credentials.
-        encode_workload_identity_context(oauth2_token, metadata)
+        encode_workload_identity_context(
+            oauth2_token, metadata, service_request_id=service_request_id,
+        )
         self._user = user
         self._service_pubkey = service_pubkey
         self._keytab_path = keytab_path
         self._oauth2_token: str | None = oauth2_token
         self._metadata = metadata
+        self._service_request_id = service_request_id
         self._principal: str | None = None
         self._entered = False
         self._service_creds = None
@@ -241,6 +246,7 @@ class IPAWorkloadIdentity:
         return build_workload_identity_attestation_cert(
             self._user, _load_public_key(self._service_pubkey), entry,
             oauth2_token=self._oauth2_token, metadata=self._metadata,
+            service_request_id=self._service_request_id,
         )
 
 
@@ -249,6 +255,7 @@ def acquire_kerberos_workload_identity(
     service_pubkey,
     *,
     oauth2_token: str,
+    service_request_id: str,
     metadata: Mapping[str, str] | None = None,
     keytab_path: str | None = None,
 ) -> IPAWorkloadIdentity:
@@ -258,5 +265,6 @@ def acquire_kerberos_workload_identity(
     """
     return IPAWorkloadIdentity(
         user, service_pubkey, oauth2_token=oauth2_token, metadata=metadata,
+        service_request_id=service_request_id,
         keytab_path=keytab_path,
     )

@@ -129,9 +129,9 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
     long plaintext_len = 0;
     unsigned char *plaintext = OPENSSL_hexstr2buf(
         strcmp(service, "mcp") == 0
-            ? "3030020100040c6f70617175652d746f6b656ea01d301b"
-              "300e0c056167656e740c05613d620a7830090c05656d7074790c00"
-            : "3011020100040c6f70617175652d746f6b656e",
+            ? "3037020101040c6f70617175652d746f6b656e0c057265712d31"
+              "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00"
+            : "3018020101040c6f70617175652d746f6b656e0c057265712d31",
         &plaintext_len);
 
     *cert_der_len_out = 0;
@@ -381,7 +381,7 @@ static void run_workload_identity_pipeline(
             unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN];
             const char *hex = mutation == WI_CONTEXT_MISSING_TOKEN
                 ? "3003020100"
-                : "3018020100040174a010300e"
+                : "301f0201010401740c057265712d31a010300e"
                   "30050c016b0c0030050c016b0c00";
             long len;
             unsigned char *plaintext = OPENSSL_hexstr2buf(hex, &len);
@@ -585,21 +585,27 @@ static void test_workload_plaintext_validation(void **state)
 {
     static const char *invalid[] = {
         "3003020100",                       /* Missing token */
-        "30050201000400",                   /* Empty token */
-        "30080201010403616263",             /* Unknown version */
-        "30080201ff0403616263",             /* Negative version */
-        "30080201000403610062",             /* Embedded NUL */
-        "30070201000402c080",               /* Overlong UTF-8 */
-        "30080201000403eda080",             /* UTF-8 surrogate */
-        "30090201000404f4908080",           /* Beyond Unicode */
-        "30070201000402c261",               /* Invalid continuation */
-        "30080201000c03616263",             /* Wrong token tag */
-        "3009020100040361626300",           /* Unknown field */
-        "3008020100040361626300",           /* Trailing data */
-        "3081080201000403616263",           /* Non-DER length */
-        "3009020200000403616263",           /* Non-DER INTEGER */
-        "30120201000403616263a008300630040c000c00", /* Empty key */
-        "3018020100040174a010300e30050c016b0c0030050c016b0c00", /* Duplicate */
+        "300c02010104000c057265712d31",         /* Empty token */
+        "300f02010204036162630c057265712d31",   /* Unknown version */
+        "300f0201ff04036162630c057265712d31",   /* Negative version */
+        "300f02010104036100620c057265712d31",   /* Embedded NUL */
+        "300e0201010402c0800c057265712d31",     /* Overlong UTF-8 */
+        "300f0201010403eda0800c057265712d31",   /* UTF-8 surrogate */
+        "30100201010404f49080800c057265712d31", /* Beyond Unicode */
+        "300e0201010402c2610c057265712d31",     /* Invalid continuation */
+        "300f0201010c036162630c057265712d31",   /* Wrong token tag */
+        "301002010104036162630c057265712d3100", /* Unknown field */
+        "300f02010104036162630c057265712d3100", /* Trailing data */
+        "30810f02010104036162630c057265712d31", /* Non-DER length */
+        "30100202000104036162630c057265712d31", /* Non-DER INTEGER */
+        /* Empty key and duplicate key. */
+        "301902010104036162630c057265712d31a008300630040c000c00",
+        "301f0201010401740c057265712d31a010300e30050c016b0c0030050c016b0c00",
+        "30080201010403616263",               /* Missing request ID */
+        "300a02010104036162630c00",           /* Empty request ID */
+        "300d02010104036162630c03610062",     /* NUL request ID */
+        "300c02010104036162630c02c080",       /* Invalid UTF-8 request ID */
+        "3011020100040c6f70617175652d746f6b656e", /* Legacy version */
     };
     unsigned char key[WORKLOAD_ENCRYPTION_KEY_LEN] = { 0 };
     X509 *cert = s4u_x509_cert_new("issuer", "alice", NULL, 0);
@@ -607,8 +613,8 @@ static void test_workload_plaintext_validation(void **state)
     unsigned char *der = NULL;
     long vector_len;
     unsigned char *vector = OPENSSL_hexstr2buf(
-        "3030020100040c6f70617175652d746f6b656ea01d301b"
-        "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+        "3037020101040c6f70617175652d746f6b656e0c057265712d31"
+        "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00",
         &vector_len);
     int len;
 
@@ -669,14 +675,14 @@ static void test_workload_plaintext_validation(void **state)
     assert_non_null(token);
     memset(token, 'x', WORKLOAD_CONTEXT_MAX_PLAINTEXT);
     assert_int_equal(ASN1_STRING_set(context->oauth2_token, token,
-                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 11), 1);
+                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 18), 1);
     len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
     assert_int_equal(len, WORKLOAD_CONTEXT_MAX_PLAINTEXT);
     check_workload_plaintext(cert, key, der, len, true);
     OPENSSL_clear_free(der, len);
     der = NULL;
     assert_int_equal(ASN1_STRING_set(context->oauth2_token, token,
-                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 10), 1);
+                                    WORKLOAD_CONTEXT_MAX_PLAINTEXT - 17), 1);
     len = i2d_WORKLOAD_IDENTITY_CONTEXT(context, &der);
     assert_int_equal(len, WORKLOAD_CONTEXT_MAX_PLAINTEXT + 1);
     assert_null(decode_workload_identity_context(der, len));
@@ -690,11 +696,12 @@ static void test_workload_plaintext_validation(void **state)
 static void test_workload_context_codec(void **state)
 {
     static const char *vectors[] = {
-        "3011020100040c6f70617175652d746f6b656e",
-        "3030020100040c6f70617175652d746f6b656ea01d301b"
-        "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
-        "3034020100040b6f70617175652df09f9492a022302030130c04636cc3a9"
-        "0c0b68c3a96c6c6f20f09f8c8d30090c05656d7074790c00",
+        "3018020101040c6f70617175652d746f6b656e0c057265712d31",
+        "3037020101040c6f70617175652d746f6b656e0c057265712d31"
+        "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+        "303b020101040b6f70617175652df09f94920c057265712d31"
+        "a022302030130c04636cc3a90c0b68c3a96c6c6f20f09f8c8d"
+        "30090c05656d7074790c00",
     };
 
     (void)state;
@@ -708,6 +715,9 @@ static void test_workload_context_codec(void **state)
         context = decode_workload_identity_context(der, len);
         assert_non_null(context);
         assert_true(workload_identity_context_valid(context));
+        assert_int_equal(ASN1_STRING_length(context->service_request_id), 5);
+        assert_memory_equal(ASN1_STRING_get0_data(context->service_request_id),
+                            "req-1", 5);
         assert_int_equal(ASN1_STRING_length(context->oauth2_token), strlen(token));
         assert_memory_equal(ASN1_STRING_get0_data(context->oauth2_token),
                              token, strlen(token));
@@ -747,13 +757,14 @@ static void test_workload_context_parse(void **state)
         const char *value;
     } vectors[] = {
         {
-            "3030020100040c6f70617175652d746f6b656ea01d301b"
-            "300e0c056167656e740c05613d620a7830090c05656d7074790c00",
+            "3037020101040c6f70617175652d746f6b656e0c057265712d31"
+            "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00",
             "opaque-token", "agent", "a=b\nx",
         },
         {
-            "3034020100040b6f70617175652df09f9492a022302030130c04636cc3a9"
-            "0c0b68c3a96c6c6f20f09f8c8d30090c05656d7074790c00",
+            "303b020101040b6f70617175652df09f94920c057265712d31"
+            "a022302030130c04636cc3a90c0b68c3a96c6c6f20f09f8c8d"
+            "30090c05656d7074790c00",
             "opaque-\xf0\x9f\x94\x92", "cl\xc3\xa9",
             "h\xc3\xa9llo \xf0\x9f\x8c\x8d",
         },
@@ -803,6 +814,7 @@ static void test_workload_context_parse(void **state)
             OPENSSL_clear_free(der, len);
 
             assert_string_equal(context->oauth2_token, vectors[i].token);
+            assert_string_equal(context->service_request_id, "req-1");
             assert_string_equal(context->metadata[value_index]->key,
                                 vectors[i].key);
             assert_string_equal(context->metadata[value_index]->value,
@@ -818,8 +830,8 @@ static void test_workload_context_parse(void **state)
 static void test_workload_context_parse_empty_metadata(void **state)
 {
     static const char *vectors[] = {
-        "3011020100040c6f70617175652d746f6b656e",
-        "3015020100040c6f70617175652d746f6b656ea0023000",
+        "3018020101040c6f70617175652d746f6b656e0c057265712d31",
+        "301c020101040c6f70617175652d746f6b656e0c057265712d31a0023000",
     };
 
     (void)state;
@@ -848,14 +860,18 @@ static void test_workload_context_parse_empty_metadata(void **state)
 static void test_workload_context_parse_invalid(void **state)
 {
     static const char *vectors[] = {
-        "30050201000400",                   /* Empty token */
-        "30080201010403616263",             /* Unknown version */
-        "30080201ff0403616263",             /* Negative version */
-        "30080201000403610062",             /* Embedded NUL */
-        "30070201000402c080",               /* Invalid UTF-8 */
-        "300c020100040742656172657220",     /* Bearer prefix */
-        "30120201000403616263a008300630040c000c00", /* Empty key */
-        "3018020100040174a010300e30050c016b0c0030050c016b0c00", /* Duplicate */
+        "300c02010104000c057265712d31",       /* Empty token */
+        "300f02010204036162630c057265712d31", /* Unknown version */
+        "300f0201ff04036162630c057265712d31", /* Negative version */
+        "300f02010104036100620c057265712d31", /* Embedded NUL */
+        "300e0201010402c0800c057265712d31",   /* Invalid UTF-8 */
+        "30130201010407426561726572200c057265712d31", /* Bearer prefix */
+        /* Empty key and duplicate key. */
+        "301902010104036162630c057265712d31a008300630040c000c00",
+        "301f0201010401740c057265712d31a010300e30050c016b0c0030050c016b0c00",
+        "300a02010104036162630c00",           /* Empty request ID */
+        "300d02010104036162630c03610062",     /* NUL request ID */
+        "300c02010104036162630c02c080",       /* Invalid UTF-8 request ID */
     };
     struct ipadb_workload_identity_context sentinel = { 0 };
     struct ipadb_workload_identity_context *context = &sentinel;
@@ -963,10 +979,10 @@ static void test_workload_metadata(void **state)
 static void test_workload_context_vector(void **state)
 {
     static const char envelope_hex[] =
-        "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
-        "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
-        "354464461fad529cee7157a8208c35f11831f35fb37cea58b5e74febd4417f247e994"
-        "ed02a";
+        "306e020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100449740ce498d126d15c01f60eb0bf85d897c126fb2f2bb1621c66e5817dd8"
+        "4b1a1e461fad089b8a7d6ba44db432961075835fb6387381420106535776c7683daa"
+        "795496d3cb615374ee64";
     static const char aad_hex[] =
         "3065020100301e060960864801650304012e3011040c000102030405060708090a0b"
         "020110040762696e64696e670201073020170d3330303130313030303030305a180f"
@@ -1007,7 +1023,10 @@ static void test_workload_context_vector(void **state)
         ikm, sizeof(ikm), "mcp/mcp.example.com@EXAMPLE.COM", 18, 1, key), 0);
     assert_int_equal(decrypt_workload_identity_context(cert, key, &context), 0);
     assert_non_null(context);
-    assert_int_equal(ASN1_INTEGER_get(context->version), 0);
+    assert_int_equal(ASN1_INTEGER_get(context->version), 1);
+    assert_int_equal(ASN1_STRING_length(context->service_request_id), 5);
+    assert_memory_equal(ASN1_STRING_get0_data(context->service_request_id),
+                        "req-1", 5);
     assert_int_equal(ASN1_STRING_length(context->oauth2_token), 12);
     assert_memory_equal(ASN1_STRING_get0_data(context->oauth2_token),
                          "opaque-token", 12);
@@ -1023,10 +1042,10 @@ static void test_workload_context_vector(void **state)
     /* Python's second vector includes the PKINIT SAN used by the real
      * workload builder, not just the legacy Subject-name fallback. */
     const char san_envelope_hex[] =
-        "3067020100301e060960864801650304012e3011040c000102030405060708090a0b"
-        "0201100442740be498d026d15c01f60eb0bf85d897c126fb8333f31c5d45d824018f"
-        "354464461fad529cee7157a8208c35f11831f35fb3fabb438add4976fde2584be30180"
-        "d8a5";
+        "306e020100301e060960864801650304012e3011040c000102030405060708090a0b"
+        "0201100449740ce498d126d15c01f60eb0bf85d897c126fb2f2bb1621c66e5817dd8"
+        "4b1a1e461fad089b8a7d6ba44db432961075835fb638738142010653d127dc5707ace"
+        "47d35f4a4fccbbae6eb";
     krb5_data user = { .data = "alice", .length = 5 };
     ASN1_OBJECT *oid = OBJ_txt2obj(OID_WORKLOAD_IDENTITY_CONTEXT, 1);
     int idx = X509_get_ext_by_OBJ(cert, oid, -1);
@@ -1134,9 +1153,11 @@ static void test_workload_identity_user_not_found(void **state)
 
     assert_non_null(cert);
     assert_non_null(context);
-    assert_int_equal(ASN1_INTEGER_set(context->version, 0), 1);
+    assert_int_equal(ASN1_INTEGER_set(context->version, 1), 1);
     assert_int_equal(ASN1_OCTET_STRING_set(context->oauth2_token,
                                           (const unsigned char *)"token", 5), 1);
+    assert_int_equal(ASN1_STRING_set(context->service_request_id,
+                                    "req-1", 5), 1);
     assert_int_equal(set_cert_name(cert, false, "alice"), 1);
     assert_int_equal(krb5_init_context(&kctx), 0);
     assert_int_equal(krb5_build_principal(kctx, &hint, 11U, "EXAMPLE.COM",

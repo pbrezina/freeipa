@@ -372,6 +372,7 @@ def build_workload_identity_attestation_cert(
     keytab_entry: KeytabEntry,
     *,
     oauth2_token: str,
+    service_request_id: str,
     metadata: Mapping[str, str] | None = None,
 ) -> bytes:
     """
@@ -385,6 +386,7 @@ def build_workload_identity_attestation_cert(
     keytab_entry:    Signing-key material and issuer principal of the form
                      service/host@REALM.
     oauth2_token:    Required raw OAuth2 user or OBO token.
+    service_request_id: Required originating service request identifier.
     metadata:        Optional string-to-string workload metadata mapping.
 
     Returns
@@ -398,7 +400,7 @@ def build_workload_identity_attestation_cert(
         host_pubkey=service_pubkey,
         keytab_entry=keytab_entry,
         workload_context=encode_workload_identity_context(
-            oauth2_token, metadata,
+            oauth2_token, metadata, service_request_id=service_request_id,
         ),
     )
 

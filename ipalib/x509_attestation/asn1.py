@@ -144,13 +144,17 @@ def encode_workload_metadata(
 
 def encode_workload_identity_context(
     oauth2_token: str, metadata: Mapping[str, str] | None = None,
+    *, service_request_id: str,
 ) -> bytes:
     """Encode the versioned token-bearing workload plaintext."""
     token = _workload_utf8(oauth2_token, "OAuth2 token", allow_empty=False)
     if token[:7].lower() == b"bearer ":
         raise ValueError("Expected a raw OAuth2 token, not an HTTP header")
+    request_id = _workload_utf8(
+        service_request_id, "service request ID", allow_empty=False,
+    )
     metadata_der = encode_workload_metadata(metadata)
-    body = _int_der(0) + _octstr(token)
+    body = _int_der(1) + _octstr(token) + _tlv(0x0c, request_id)
     if metadata_der != _seq(b""):
         body += _explicit(0, metadata_der)
     encoded = _seq(body)
