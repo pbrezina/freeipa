@@ -2188,6 +2188,22 @@ workload_identity_set_claims(krb5_context kcontext, krb5_db_entry *entry,
     if (ret)
         goto done;
 
+    for (size_t i = 0; i < context->metadata_count; i++) {
+        const struct ipadb_workload_metadata_entry *item = context->metadata[i];
+        char *id = talloc_asprintf(claims, "%s%s",
+                                   IPA_WI_CLAIM_SERVICE_DATA, item->key);
+
+        if (id == NULL) {
+            ret = ENOMEM;
+            goto done;
+        }
+        ret = ipadb_claims_add_string(claims, CLAIMS_SOURCE_TYPE_CERTIFICATE,
+                                      id, item->value);
+        talloc_free(id);
+        if (ret)
+            goto done;
+    }
+
     talloc_free(ied->wi_claims);
     ied->wi_claims = claims;
     claims = NULL;

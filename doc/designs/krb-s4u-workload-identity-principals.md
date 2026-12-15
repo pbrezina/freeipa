@@ -430,6 +430,16 @@ The KDC captures the user identity before replacing its principal with the
 BOT name. User and service identities are not arbitrary metadata inputs.
 The request ID describes the acquisition, not every use of a reusable ticket.
 
+Each metadata entry becomes a single-valued STRING claim named
+`ipa://service_data/<key>`, with certificate source. The suffix is the exact
+input key: it is opaque text, not a URI path to normalize or percent-decode.
+Case, Unicode spelling, slashes and percent signs are preserved. Prefixing all
+customer keys prevents them from overriding the fixed identity claims.
+Empty values are preserved; omitted or empty metadata adds no claims.
+Metadata is descriptive service input, not an independently verified identity
+or an authorization grant. Additional content/policy validation is future work;
+the existing UTF-8, uniqueness and plaintext-size checks remain in force.
+
 The `ipa://` prefix is an IPA-defined identifier convention, not a registered
 URI scheme or Microsoft claim namespace. The profile version is independent
 of the certificate context version. Consumer support and preservation through

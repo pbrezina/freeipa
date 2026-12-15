@@ -15,6 +15,7 @@
 #define IPA_WI_CLAIM_OBO_USERNAME "ipa://obo_username"
 #define IPA_WI_CLAIM_SERVICE_PRINCIPAL "ipa://service_principal"
 #define IPA_WI_CLAIM_SERVICE_REQUEST_ID "ipa://service_request_id"
+#define IPA_WI_CLAIM_SERVICE_DATA "ipa://service_data/"
 #define IPA_WI_CLAIMS_VERSION UINT64_C(1)
 
 /*

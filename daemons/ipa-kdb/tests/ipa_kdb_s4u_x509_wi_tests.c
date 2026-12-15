@@ -130,8 +130,13 @@ build_workload_identity_cert(const unsigned char *ikm, size_t ikm_len,
     long plaintext_len = 0;
     unsigned char *plaintext = OPENSSL_hexstr2buf(
         strcmp(service, "mcp") == 0
-            ? "3037020101040c6f70617175652d746f6b656e0c057265712d31"
-              "a01d301b300e0c056167656e740c05613d620a7830090c05656d7074790c00"
+            ? "308186020101040c6f70617175652d746f6b656e0c057265712d31"
+              "a06c306a300e0c056167656e740c05613d620a78"
+              "30130c04636cc3a90c0b68c3a96c6c6f20f09f8c8d"
+              "30090c05656d7074790c00"
+              "30220c126970613a2f2f6f626f5f757365726e616d65"
+              "0c0c6e6f742d7468652d75736572"
+              "30140c09706174682f252f2e2e0c076c69746572616c"
             : "3018020101040c6f70617175652d746f6b656e0c057265712d31",
         &plaintext_len);
 
@@ -318,14 +323,14 @@ mutate_workload_context(X509 *cert, enum workload_context_mutation mutation)
             der = extended;
             der[len++] = 0;
         } else if (mutation == WI_CONTEXT_NON_DER) {
-            /* BER permits a long-form length where DER requires short form. */
-            assert_true(len < 128);
+            /* Add a redundant length octet, valid BER but never valid DER. */
+            unsigned char length = der[1];
             unsigned char *extended = OPENSSL_realloc(der, len + 1);
             assert_non_null(extended);
             der = extended;
             memmove(der + 3, der + 2, len - 2);
-            der[2] = der[1];
-            der[1] = 0x81;
+            der[2] = length < 128 ? length : 0;
+            der[1] = length < 128 ? 0x81 : length + 1;
             len++;
         } else if (mutation == WI_CONTEXT_MALFORMED) {
             der[0] = 0xff;
@@ -558,7 +563,23 @@ static void run_workload_identity_pipeline(
     assert_wi_claim(user_ied.wi_claims, IPA_WI_CLAIM_SERVICE_REQUEST_ID,
                     CLAIMS_SOURCE_TYPE_CERTIFICATE, "req-1");
     assert_int_equal(user_ied.wi_claims->claims_arrays[0].claims_count, 4);
-    assert_int_equal(user_ied.wi_claims->claims_arrays[1].claims_count, 1);
+    if (strcmp(service, "mcp") == 0) {
+        assert_wi_claim(user_ied.wi_claims, "ipa://service_data/agent",
+                        CLAIMS_SOURCE_TYPE_CERTIFICATE, "a=b\nx");
+        assert_wi_claim(user_ied.wi_claims, "ipa://service_data/empty",
+                        CLAIMS_SOURCE_TYPE_CERTIFICATE, "");
+        assert_wi_claim(user_ied.wi_claims, "ipa://service_data/cl\xc3\xa9",
+                        CLAIMS_SOURCE_TYPE_CERTIFICATE,
+                        "h\xc3\xa9llo \xf0\x9f\x8c\x8d");
+        assert_wi_claim(user_ied.wi_claims,
+                        "ipa://service_data/ipa://obo_username",
+                        CLAIMS_SOURCE_TYPE_CERTIFICATE, "not-the-user");
+        assert_wi_claim(user_ied.wi_claims, "ipa://service_data/path/%/..",
+                        CLAIMS_SOURCE_TYPE_CERTIFICATE, "literal");
+        assert_int_equal(user_ied.wi_claims->claims_arrays[1].claims_count, 6);
+    } else {
+        assert_int_equal(user_ied.wi_claims->claims_arrays[1].claims_count, 1);
+    }
 
     /* A fresh SSH attestation must retain this exact issued principal. */
     s4u_x509_test_ssh_reuse(entry_out->princ, fips_mode);
